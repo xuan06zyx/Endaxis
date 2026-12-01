@@ -3,7 +3,10 @@ import type {
   BuffAttributeEffect,
   BuffDamageEffect,
 } from '../../../core/combat/receipt/combatReceipt';
-import { isCorrosionTimelineBuff } from '../../../core/projection/buffTimelineViz';
+import {
+  isCorrosionTimelineBuff,
+  type DisplayBuffTimelineSegment,
+} from '../../../core/projection/buffTimelineViz';
 import { elementalAttachments } from '../../../data/buffs/elementalAttachments';
 import { commonBuffDefinitions } from '../../../data/buffs/commonDefinitions';
 
@@ -137,6 +140,37 @@ export interface SimpleBuffModifierDisplayFact {
 }
 
 /** 只展示已解析的属性事实；候选未启用时不把配置值当成生效加成。 */
+export function corrosionTooltipAtOffset(
+  segment: DisplayBuffTimelineSegment,
+  title: string,
+  left: number,
+  pointX: (frame: number) => number,
+  i18n: BuffDisplayI18n,
+): ((offset: number) => string) | undefined {
+  if (!isCorrosionTimelineBuff(segment.buffId)) return undefined;
+  const description = `${title}\n${i18n.t('buffEffects.corrosionOverTime')}`;
+  // members 保留合并前的回执窗口；在同一像素边界采用新窗口。
+  const samples = [...new Set(segment.members.map(member => member.startFrame))]
+    .sort((a, b) => a - b)
+    .map(frame => {
+      const active = segment.members.filter(
+        member => member.startFrame <= frame && frame < member.endFrame,
+      );
+      const effects = [
+        ...new Map(active.map(member => [member.instanceId, member])).values(),
+      ].flatMap(member => member.attributeEffects ?? []);
+      const summary = resolveBuffEffectSummary({ enabled: true, attributeEffects: effects }, i18n);
+      return {
+        offset: pointX(frame) - left,
+        text: summary
+          ? `${description}\n${i18n.t('buffEffects.corrosionAtTime', { summary })}`
+          : description,
+      };
+    });
+  return offset =>
+    (samples.findLast(sample => sample.offset <= offset) ?? samples[0])?.text ?? description;
+}
+
 export function resolveBuffEffectSummary(
   segment: {
     readonly buffId?: string;
@@ -266,7 +300,17 @@ export function resolveBuffEffectSummary(
     const types = isArts
       ? i18n.t('buffEffects.arts')
       : effect.damageTypes?.map(type => i18n.t(`buffEffects.types.${type}`)).join(' / ');
-    const side = i18n.t(`buffEffects.${effect.side}`, { type: types ?? '' }).trim();
+    const crushOnly =
+      effect.conditional &&
+      !types &&
+      !effect.conditionSummary?.partial &&
+      effect.conditionSummary?.requirements.length === 1 &&
+      effect.conditionSummary.requirements[0] === 'crush';
+    const side = i18n
+      .t(`buffEffects.${effect.side}`, {
+        type: crushOnly ? i18n.t('effects.name.crush') : (types ?? ''),
+      })
+      .trim();
     const zone = i18n.t(`hitDetail.damageZones.${effect.zone}`);
     const plainDamage = effect.zone === 'normal' || effect.zone === 'product';
     const value = effect.attributeEffect
@@ -288,7 +332,7 @@ export function resolveBuffEffectSummary(
       : i18n.t('buffEffects.conditional');
     if (value)
       lines.push(
-        `${side}${effect.attributeEffect || (!plainDamage && effect.multiplier === undefined) ? ' · ' : ' '}${value}${effect.conditional ? `（${conditionText}）` : ''}`,
+        `${side}${effect.attributeEffect || (!plainDamage && effect.multiplier === undefined) ? ' · ' : crushOnly ? '' : ' '}${value}${effect.conditional && !crushOnly ? `（${conditionText}）` : ''}`,
       );
   }
   return lines.length ? lines.join('\n') : undefined;

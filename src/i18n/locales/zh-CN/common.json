@@ -1853,7 +1853,7 @@
         "cryo": "寒冷",
         "lifeDrain": "生命汲取",
         "nature": "自然",
-        "ether": "以太"
+        "ether": "超域"
       },
       "damageTagNames": {
         "normalAttack": "普通攻击",
@@ -2082,13 +2082,17 @@
         "zhuangFangyiThunder": "青霆剑",
         "arcaneSigils": "破晦",
         "liinoMusic": "演唱姿态",
+        "siInk": "笔意",
+        "kayWeapons": "无底武器库",
         "typhoeaArrows": "猎物清点"
       },
       "values": {
+        "siInk": "记录伤害",
         "tangtangDroplets": "涡流数量",
         "laevatainCounter": "熔火层数",
         "zhuangFangyiThunder": "青霆剑数量",
         "arcaneSigils": "破晦阶段",
+        "kayWeapons": "武器",
         "typhoeaArrows": "猎矢数量"
       },
       "descriptions": {
@@ -2100,7 +2104,12 @@
         "typhoeaArrows": "猎矢可强化提弗洛斯的射击；每2点启示可以转化为1枚猎矢。"
       },
       "numericState": "{value} / {maximum}",
-      "counterState": "猎矢 {battle}/{maximumArrows}，启示 {points}/{maximumPoints}",
+      "siInactive": "未记录",
+      "siBelowUnit": "不足 1 万",
+      "siRecorded": "{value} 万",
+      "kayTalent": "热切天性",
+      "kayState": "武器 {value}/3\n热切天性 {points}/3",
+      "counterState": "猎矢 {battle}/{maximumArrows}\n启示 {points}/{maximumPoints}",
       "mode": "当前姿态",
       "modes": {
         "normal": "演唱姿态",
@@ -2975,6 +2984,7 @@
   "buffEffects": {
     "maxHp": "最大生命值",
     "allResistance": "全抗性",
+    "corrosionAtTime": "当前时刻{summary}",
     "corrosionOverTime": "全抗性随时间降低",
     "resistance": "抗性",
     "attacker": "造成的{type}伤害",
@@ -2982,6 +2992,7 @@
     "arts": "法术",
     "conditional": "仅在附加条件满足时生效",
     "types": {
+      "ether": "超域",
       "physical": "物理",
       "heat": "灼热",
       "electric": "电磁",
@@ -2991,6 +3002,7 @@
     "requirements": {
       "casterControlled": "施法者为主控干员",
       "heavyAttack": "本次命中为重击",
+      "crush": "本次命中为猛击",
       "sameSkillCast": "与施加此效果的技能属于同次施放",
       "additional": "另有条件，请查看条件图"
     }
