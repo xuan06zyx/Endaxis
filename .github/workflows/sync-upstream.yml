@@ -85,13 +85,29 @@ jobs:
 
       - name: Push merged branch
         if: steps.sync.outputs.synced == 'true'
+        shell: pwsh
         run: |
-          git push origin HEAD:refactor/v3
-          # 同时把默认分支 main 快进到同一提交。
-          # 原因：GitHub 的定时任务**只从默认分支加载工作流**，而本仓库默认分支是
-          # main。工作流只存在于 refactor/v3 时，它不会被调度——这正是第一次上线后
-          # "从来没跑过"的根本原因（tag 触发的发布不受影响，所以那个一直正常）。
-          git push origin HEAD:main
+          # 两个分支必须在**同一次推送**里推完。
+          #
+          # 默认分支 main 也要跟上：GitHub 的定时任务只从默认分支加载工作流，
+          # 工作流只存在于 refactor/v3 时不会被调度（第一次上线后"从来没跑过"就是这个原因）。
+          #
+          # 但早先这里是两条独立的 git push，实测会撞上 GitHub 的服务端复制延迟：
+          #     HEAD -> refactor/v3  成功
+          #     HEAD -> main         ! [remote rejected] (missing necessary objects)
+          # 因为推送新对象后、对象复制到 main 所在节点前，第二次推送就到了。
+          # 合并成一次推送后不存在这个中间窗口。
+          $pushed = $false
+          for ($attempt = 1; $attempt -le 3; $attempt++) {
+            git push origin HEAD:refactor/v3 HEAD:main
+            if ($LASTEXITCODE -eq 0) { $pushed = $true; break }
+            Write-Host "::warning::推送第 $attempt 次失败，10 秒后重试"
+            Start-Sleep -Seconds 10
+          }
+          if (-not $pushed) {
+            Write-Host '::error::推送分支失败（已重试 3 次）'
+            exit 1
+          }
 
       - name: Publish release for the synced version
         if: steps.sync.outputs.synced == 'true'
