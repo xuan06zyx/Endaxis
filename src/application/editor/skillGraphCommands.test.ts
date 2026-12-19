@@ -1,3 +1,4 @@
+import { createTestTrack } from '../../core/project/fixtures/track';
 import { skillFixture } from '../../test/skillFixture';
 import type { SkillDefinition } from '../../../packages/game-data-contract/src/skills.ts';
 import { expect, it } from 'vitest';
@@ -8,10 +9,8 @@ import { createGameDataRepository } from '../../data/createGameDataRepository';
 import { perlica } from '../../data/operators/perlica.generated';
 import { createScenarioEditorSession } from '../../test/scenarioEditorSession';
 import { editSkillCastGraph, replaceSkillCastDefinition } from './skillGraphCommands';
-import {
-  readGraphPresentation,
-  sameScenarioExceptGraphPresentation,
-} from '../../core/project/graphPresentation';
+import { readGraphPresentation } from '../../core/project/graphPresentation';
+import { sameScenarioSimulationInputs } from '../simulation/scenarioSimulationInputs';
 
 it('自定义图的排版独立保存，撤销不改变技能逻辑和模拟输入', () => {
   const { project, scenario, repository, definition } = fixture();
@@ -30,7 +29,7 @@ it('自定义图的排版独立保存，撤销不改变技能逻辑和模拟输�
   );
   const next = session.snapshot.scenario;
   expect(next.tracks[0]!.skillCasts[0]!.customDefinition).toBe(definition);
-  expect(sameScenarioExceptGraphPresentation(scenario, next)).toBe(true);
+  expect(sameScenarioSimulationInputs(scenario, next)).toBe(true);
   expect(next.tracks[0]!.skillCasts[0]!.presentation?.graph).toEqual(presentation);
   expect(parseProjectDocument(serializeProjectDocument({ ...project, scenarios: [next] }))).toEqual(
     { ok: true, value: { ...project, scenarios: [next] } },
@@ -49,7 +48,7 @@ it('自定义图的排版独立保存，撤销不改变技能逻辑和模拟输�
       presentation: { ...cast.presentation, disabled: true },
     })),
   };
-  expect(sameScenarioExceptGraphPresentation(next, disabled)).toBe(false);
+  expect(sameScenarioSimulationInputs(next, disabled)).toBe(false);
 });
 
 it('库图不因传入排版而产生存档改动', () => {
@@ -146,27 +145,15 @@ function fixture(custom = true) {
   });
   const project = createEmptyProject({ createdWith: 'test' });
   const scenario = project.scenarios[0]!;
-  scenario.tracks[0] = {
-    id: 'track',
-    operator: {
-      operatorSlug: perlica.slug,
-      level: 90,
-      promoted: true,
-      potential: 0,
-      trustLevel: 4,
-      skillLevels: { basicAttack: 1 },
-      talentStates: {},
-    },
-    weapon: null,
-    gears: { armor: null, gloves: null, accessory1: null, accessory2: null },
-    initialState: { ultimateEnergy: 0 },
+  scenario.tracks[0] = createTestTrack('track', perlica.slug, {
+    operator: { skillLevels: { basicAttack: 1 } },
     skillCasts: ['first', 'second'].map(id => ({
       id,
       ...(custom && id === 'first' ? { customDefinition: structuredClone(definition) } : {}),
       source: { kind: 'operatorSkill', skillGroupKey: 'basicAttack', skillKey: 'editable' },
       placement: { startFrame: 0 },
     })),
-  };
+  });
   const command = editSkillCastGraph(
     repository,
     'first',
@@ -225,14 +212,6 @@ it('非法回边和删除被引用节点均不能进入历史', () => {
     expect(session.snapshot.scenario).toBe(scenario);
     expect(session.canUndo).toBe(false);
   }
-});
-
-it('复用场景继承边界，禁止通过编辑图改变冻结的历史输入', () => {
-  const { scenario, command } = fixture();
-  const session = createScenarioEditorSession(scenario, 50, { inputBeforeFrame: 30 });
-  expect(() => session.commit('edit-history', command)).toThrow();
-  expect(session.snapshot.scenario).toBe(scenario);
-  expect(session.canUndo).toBe(false);
 });
 
 it('无改动不创建覆盖，不增加撤销记录', () => {
@@ -375,9 +354,9 @@ it('完整保存拒绝错误技能身份、非法参数、过期快照，失败�
   expect(session.canUndo).toBe(false);
 });
 
-it('完整保存复用冻结输入约束，同内容定义不创建无意义覆盖', () => {
+it('完整保存同内容定义不创建覆盖', () => {
   const { scenario, repository, definition } = fixture();
-  const session = createScenarioEditorSession(scenario, 50, { inputBeforeFrame: 30 });
+  const session = createScenarioEditorSession(scenario);
   expect(
     session.commit(
       'noop',
@@ -391,20 +370,6 @@ it('完整保存复用冻结输入约束，同内容定义不创建无意义覆�
       ),
     ),
   ).toBe(false);
-  expect(() =>
-    session.commit(
-      'edit-history',
-      replaceSkillCastDefinition(
-        repository,
-        'first',
-        {
-          ...definition,
-          timelineBlockFrames: 40,
-        },
-        definition,
-      ),
-    ),
-  ).toThrow();
   expect(session.snapshot.scenario).toBe(scenario);
   expect(session.canUndo).toBe(false);
 });

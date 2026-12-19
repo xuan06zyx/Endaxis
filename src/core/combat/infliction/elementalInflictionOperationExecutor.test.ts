@@ -35,6 +35,7 @@ describe('ElementalInflictionOperationExecutor', () => {
           ],
     );
     const executor = new ElementalInflictionOperationExecutor({
+      hasEnemy: id => id === 'enemy',
       sourceOperatorId: 'definition-owner',
       targetId: 'enemy',
       skillId: 'skill',
@@ -46,7 +47,6 @@ describe('ElementalInflictionOperationExecutor', () => {
       applyOperation,
       emitSourceEvent: vi.fn(),
       emitTargetEvent: vi.fn(),
-      delegate: { execute: () => true, evaluate: () => false },
     });
     const step: ResolvedCombatStepForKind<'applyElementalInfliction'> = {
       ...STEP,
@@ -82,6 +82,7 @@ describe('ElementalInflictionOperationExecutor', () => {
       { kind: 'enemy' as const, enemyId: 'enemy' },
     ]);
     const executor = new ElementalInflictionOperationExecutor({
+      hasEnemy: id => id === 'enemy',
       sourceOperatorId: 'operator',
       targetId: 'enemy',
       skillId: 'skill',
@@ -92,7 +93,6 @@ describe('ElementalInflictionOperationExecutor', () => {
       applyOperation,
       emitSourceEvent,
       emitTargetEvent,
-      delegate: { execute: () => true, evaluate: () => false },
     });
     const step: ResolvedCombatStepForKind<'applyElementalInfliction'> = {
       ...STEP,
@@ -121,6 +121,7 @@ describe('ElementalInflictionOperationExecutor', () => {
     succeeds => {
       const record = vi.fn();
       const executor = new ElementalInflictionOperationExecutor({
+        hasEnemy: id => id === 'enemy',
         sourceOperatorId: 'operator',
         targetId: 'enemy',
         skillId: 'skill',
@@ -135,7 +136,6 @@ describe('ElementalInflictionOperationExecutor', () => {
               : undefined,
         emitSourceEvent: vi.fn(),
         emitTargetEvent: vi.fn(),
-        delegate: { execute: () => true, evaluate: () => false },
       });
       executor.execute(STEP);
       const conversions = record.mock.calls
@@ -163,6 +163,7 @@ describe('ElementalInflictionOperationExecutor', () => {
       nonReturnedSpCost: 0,
     };
     const executor = new ElementalInflictionOperationExecutor({
+      hasEnemy: id => id === 'enemy',
       sourceOperatorId: 'operator',
       targetId: 'enemy',
       skillId: 'skill',
@@ -173,7 +174,6 @@ describe('ElementalInflictionOperationExecutor', () => {
       emitSourceEvent: vi.fn(),
       emitTargetEvent: vi.fn(),
       triggerSpellBurst,
-      delegate: { execute: vi.fn(() => true), evaluate: vi.fn(() => false) },
     });
 
     expect(
@@ -195,50 +195,89 @@ describe('ElementalInflictionOperationExecutor', () => {
     });
   });
 
-  it.each([undefined, 'operator', 'ability:1', 'enemy'])(
-    'Buff 宿主 %s 必须匹配绑定敌人且在事件前校验',
-    ownerId => {
+  it.each(['enemy', 'enemy:backup'])(
+    '调整敌人排序后，附着保留非首位的 Buff 宿主 %s',
+    buffOwnerId => {
       const applyOperation = vi.fn();
-      const emitSourceEvent = vi.fn();
-      const emitTargetEvent = vi.fn();
       const record = vi.fn();
+      const getExistingAttachment = vi.fn(() => null);
+      const emitTargetEvent = vi.fn();
       const executor = new ElementalInflictionOperationExecutor({
-        sourceOperatorId: 'operator',
-        targetId: 'enemy',
+        hasEnemy: id => id === 'enemy:first' || id === buffOwnerId,
+        sourceOperatorId: 'op',
         skillId: 'skill',
+        targetId: 'enemy:first',
         clock: new CombatClock(),
         receipt: { record },
-        getExistingAttachment: () => null,
+        getExistingAttachment,
         applyOperation,
-        emitSourceEvent,
+        emitSourceEvent: vi.fn(),
         emitTargetEvent,
-        delegate: { execute: () => true, evaluate: () => false },
       });
-      const execute = () =>
-        executor.execute(
-          { ...STEP, parameters: { ...STEP.parameters, target: 'buffOwner' } },
-          {
-            blackboard: new ActionBlackboard(),
-            ...(ownerId === undefined ? {} : { buffOwnerId: ownerId }),
-          },
-        );
-      if (ownerId === 'enemy') {
-        expect(execute()).toBe(true);
-        expect(applyOperation).toHaveBeenCalledOnce();
-        expect(record).toHaveBeenCalledWith(
-          expect.objectContaining({ targetId: 'enemy', sourceId: 'operator' }),
-        );
-      } else {
-        expect(execute).toThrow(
-          ownerId === undefined ? 'requires a Buff lifecycle owner' : 'not the bound enemy',
-        );
-        expect(applyOperation).not.toHaveBeenCalled();
-        expect(emitSourceEvent).not.toHaveBeenCalled();
-        expect(emitTargetEvent).not.toHaveBeenCalled();
-        expect(record).not.toHaveBeenCalled();
-      }
+      executor.execute(
+        { ...STEP, parameters: { ...STEP.parameters, target: 'buffOwner' } },
+        { blackboard: new ActionBlackboard(), buffOwnerId },
+      );
+      expect(getExistingAttachment).toHaveBeenCalledWith('op', buffOwnerId);
+      expect(applyOperation.mock.calls[0]?.slice(-2)).toEqual(['op', buffOwnerId]);
+      expect(emitTargetEvent.mock.calls.map(([, event]) => event.targetId)).toEqual([
+        buffOwnerId,
+        buffOwnerId,
+      ]);
+      expect(record).toHaveBeenCalledWith(expect.objectContaining({ targetId: buffOwnerId }));
     },
   );
+
+  it.each([
+    undefined,
+    'operator',
+    'ability:1',
+    'ability-entity:1',
+    'enemy:',
+    'enemy:  ',
+    'enemy:missing',
+    'enemy',
+  ])('Buff 宿主 %s 必须匹配绑定敌人且在事件前校验', ownerId => {
+    const applyOperation = vi.fn();
+    const emitSourceEvent = vi.fn();
+    const emitTargetEvent = vi.fn();
+    const record = vi.fn();
+    const executor = new ElementalInflictionOperationExecutor({
+      hasEnemy: id => id === 'enemy',
+      sourceOperatorId: 'operator',
+      targetId: 'enemy',
+      skillId: 'skill',
+      clock: new CombatClock(),
+      receipt: { record },
+      getExistingAttachment: () => null,
+      applyOperation,
+      emitSourceEvent,
+      emitTargetEvent,
+    });
+    const execute = () =>
+      executor.execute(
+        { ...STEP, parameters: { ...STEP.parameters, target: 'buffOwner' } },
+        {
+          blackboard: new ActionBlackboard(),
+          ...(ownerId === undefined ? {} : { buffOwnerId: ownerId }),
+        },
+      );
+    if (ownerId === 'enemy') {
+      expect(execute()).toBe(true);
+      expect(applyOperation).toHaveBeenCalledOnce();
+      expect(record).toHaveBeenCalledWith(
+        expect.objectContaining({ targetId: 'enemy', sourceId: 'operator' }),
+      );
+    } else {
+      expect(execute).toThrow(
+        ownerId === undefined ? 'requires a Buff lifecycle owner' : 'not the bound enemy',
+      );
+      expect(applyOperation).not.toHaveBeenCalled();
+      expect(emitSourceEvent).not.toHaveBeenCalled();
+      expect(emitTargetEvent).not.toHaveBeenCalled();
+      expect(record).not.toHaveBeenCalled();
+    }
+  });
 
   it('queries attachment after before-events and applies operations before after-events', () => {
     const order: string[] = [];
@@ -258,6 +297,7 @@ describe('ElementalInflictionOperationExecutor', () => {
       },
     };
     const executor = new ElementalInflictionOperationExecutor({
+      hasEnemy: id => id === 'enemy',
       sourceOperatorId: 'operator',
       targetId: 'enemy',
       skillId: 'skill',
@@ -279,7 +319,6 @@ describe('ElementalInflictionOperationExecutor', () => {
         order.push(`target:${event}`);
         if (event === 'beforeTakeInfliction') attachment = { element: 'heat', layers: 2 };
       },
-      delegate: { execute: vi.fn(() => true), evaluate: vi.fn(() => false) },
     });
 
     expect(executor.execute(STEP, { blackboard: new ActionBlackboard(), skillCastInfo })).toBe(

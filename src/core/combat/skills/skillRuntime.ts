@@ -8,8 +8,11 @@ import type { EnemyPartTransferInfo } from '../state/foundationState';
 import type { CompiledAbilityEntityChildSkillProgram } from '../../compiler/combatProgram';
 import type { CompiledCondition } from '../../compiler/compiledGraphData';
 import type { CompiledStepParameters } from '../../compiler/compiledGraphData.ts';
-import type { RuntimeTargetGroup } from '../../game-data/logicalAbilityEntity';
-import type { DamageElement } from '../../game-data/operatorDefinition';
+import type {
+  DamageElement,
+  OperatorRole,
+  OperatorWeaponType,
+} from '../../game-data/operatorDefinition';
 import type { CallbackSkillHostFactory } from '../abilities/callbackSkillHost';
 import type { ProjectileCallbackRuntime } from '../abilities/projectileCallbackRuntime';
 import type { ProjectileLifetimeReference } from '../abilities/projectileLifecycleRuntime';
@@ -19,33 +22,21 @@ import type { DamageModifierConditionInput } from '../damage/damageModifiers';
 import type { PoiseModifierConditionInput } from '../damage/poiseModifiers';
 import type { HealModifierConditionInput } from '../heal/healModifiers';
 import type { CombatObjectRef } from '../receipt/combatReceipt';
-import type {
-  BoneAttachState,
-  ActionBuffReferencesState,
-  ActionRegistrationState,
-  ActionEntityTagsState,
-} from '../state/actionState';
+import { createActionSequenceHostState, type OperationStepData } from '../state/actionState';
 import type { ActionBlackboardState } from '../state/foundationState';
 import type { TimelineActionProcessor } from '../timeline/timelineActionProcessor';
 import type { ComboWindowRuntime } from './comboWindowRuntime';
 
-import {
-  DamageCalculationSnapshots,
-  type DamageCalculationSnapshotProgram,
-} from '../damage/damageCalculationSnapshots';
-import type { AbilityResponseEvent, AbilitySkillPayload } from '../events/combatAbilityEvent';
+import type { CombatAbilityEvent, AbilitySkillPayload } from '../events/combatAbilityEvent';
 import {
   createSkillExecutionState,
   type RegisteredBasicAttackMapping,
   type RuntimeSkillState,
+  type SkillCastInput,
   type SkillCooldownSnapshot,
   type SkillRuntimeState,
 } from '../state/abilityState';
-import type {
-  ActionValueCalculation,
-  BuffReference,
-  SkillCastStartPreparation,
-} from '../state/foundationState';
+import type { ActionValueCalculation, BuffReference } from '../state/foundationState';
 import { applySkillCastStartPreparation } from './skillCastStartPreparation';
 import {
   advanceSkillExecution,
@@ -92,25 +83,19 @@ import type {
 } from '../../compiler/combatProgram';
 import type {
   AbilityEntityTargetRef,
+  RuntimeTargetGroup,
+  EntityTargetRef,
   RuntimeTargetRef,
 } from '../../game-data/logicalAbilityEntity';
 import { RuntimeTargetContext } from '../abilities/runtimeTargetContext';
-import { ActionBlackboard } from '../actions/actionBlackboard';
+import { ActionBlackboard, limitValueCalculation } from '../actions/actionBlackboard';
 import { CombatActionSequenceRuntime } from '../actions/combatActionSequenceRuntime';
-import type { CombatOperationPrograms } from '../actions/combatOperationPrograms';
-import type { CombatExecutionContext } from '../actions/combatStep';
 import type { BuffApplicationHandle } from '../buffs/buffOperationExecutor';
 import { buffReferenceKey } from '../buffs/buffReference';
-import type {
-  CombatSemanticEvent,
-  CombatSemanticEventRuntime,
-} from '../events/combatSemanticEventRuntime';
+import type { CombatSemanticEventRuntime } from '../events/combatSemanticEventRuntime';
 import type { CombatReceiptSink } from '../receipt/combatReceipt';
 import type { CombatResources } from '../resources/combatResources';
-import {
-  createCombatOperationHostState,
-  type CombatOperationHostState,
-} from '../state/actionState';
+import type { ProjectileActionSource } from '../state/instanceState';
 import type { BuffFinishReason, CombatSkillCastInfo } from '../state/foundationState';
 import { COMBAT_FRAME_INTERVAL, type CombatClock } from '../time/combatClock';
 
@@ -128,7 +113,25 @@ export interface RuntimeSkillTransition {
   readonly attachBuffToNextSkill: (buff: BuffApplicationHandle) => void;
 }
 
-/** 技能运行时把普通操作和条件判断委托给战斗装配层的端口。 */
+/** 按实体读取干员的静态身份，动作不能从伤害元素或技能种类反推这些字段。 */
+export interface CombatOperatorIdentity {
+  /** 原始轨道对应的零基队伍槽位；不能用过滤空轨后的干员顺序代替。 */
+  readonly squadSlotIndex?: number;
+  /** CharacterTable.profession 的一一映射；仅职业筛选实际出现时要求提供。 */
+  readonly operatorRole?: OperatorRole;
+  readonly weaponType?: OperatorWeaponType;
+  /** CharacterTable.charTypeId 的一一映射；仅角色类型筛选实际出现时要求提供。 */
+  readonly element?: DamageElement;
+  /** CharacterTable.charTypeId 原字符串，不从技能或展示属性推断。 */
+  readonly characterTypeId?: string;
+}
+
+export type QueryCombatTargets = (
+  query: CompiledTargetQuery,
+  context: CombatOperationContext,
+) => RuntimeTargetGroup;
+
+/** 动作和条件在本次调用中共享的上下文。 */
 export interface CombatOperationContext {
   /** 仅 Buff 结束动作及其同步子调用读取，不是能力事件。 */
   readonly buffFinishContext?: BuffFinishContext;
@@ -138,11 +141,6 @@ export interface CombatOperationContext {
   readonly executingSkillElement?: DamageElement;
   /** 当前执行程序/放置块；不能用继承的 originCastId 代替实际宿主。 */
   readonly executionActionId?: string;
-  /** 仅在执行持有登记的步骤时挂接，实际数据由动作树持有。 */
-  actionRegistrationState?: ActionRegistrationState;
-  actionBuffReferencesState?: ActionBuffReferencesState;
-  actionEntityTagsState?: ActionEntityTagsState;
-  boneAttachState?: BoneAttachState;
   /** 三类结算互斥的临时上下文；不冒充能力事件，也不覆盖 Buff 的来源身份。 */
   readonly modifierContext?:
     | {
@@ -162,8 +160,6 @@ export interface CombatOperationContext {
   readonly blackboard: ActionBlackboard;
   /** 仅当前技能宿主提供；随技能切面保存，不从Buff来源推断。 */
   readonly skillExecution?: Pick<SkillRuntimeState['execution'], 'hasOutputDamageBattle'>;
-  /** 由宿主 Reset 准备、按动作实例保存的原生攻击计算快照。 */
-  readonly damageCalculationSnapshots?: DamageCalculationSnapshots;
   /** 只有读取或写入原生 Context 目标组的步骤才要求存在。 */
   readonly targetContext?: RuntimeTargetContext;
   /** 原生 InputTarget 集合；技能保存施放目标，事件临时替换输入，首目标由集合读取。 */
@@ -184,13 +180,8 @@ export interface CombatOperationContext {
   readonly pendingNextSkillId?: string;
   /** 把已脱离当前动作寿命的同一 Buff 实例转交给下一技能。 */
   readonly attachBuffToNextSkill?: (buff: BuffApplicationHandle) => void;
-  /**
-   * 当前同步事件的来源施法；与拥有该响应的 Buff 自身来源施法严格分离。
-   * null 明确表示原生事件载荷没有来源；undefined 表示生产端未提供该端口。
-   */
-  readonly eventSkillCastInfo?: CombatSkillCastInfo | null;
   /** 仅在同步事件响应期间存在；普通技能步骤不得假设它可用。 */
-  readonly event?: CombatSemanticEvent | AbilityResponseEvent;
+  readonly event?: CombatAbilityEvent;
   /** 仅由 Buff 实例响应提供；用于保留原生 ActionSource 身份。 */
   readonly buffSourceId?: string;
   /** 仅由 Buff 实例响应提供；用于保留原生 ActionOwner 身份。 */
@@ -256,8 +247,10 @@ export interface CombatOperationContext {
 }
 
 export interface CombatOperationExecutor {
+  /** 仅在发射时记录。只保存身份，不把执行器或技能图写入切面。 */
+  readonly projectileSource?: () => ProjectileActionSource;
   /** Channeling 的计数身份；执行子动作仍使用实际命中目标。 */
-  readonly channelingCountTarget?: (target: RuntimeTargetRef) => RuntimeTargetRef;
+  readonly channelingCountTarget?: (target: EntityTargetRef) => EntityTargetRef;
   readonly ownerTagQuery?: (context: CombatOperationContext) => {
     observe(changed: () => void): () => void;
     matches(
@@ -265,10 +258,7 @@ export interface CombatOperationExecutor {
     ): boolean;
   };
   readonly comboWindows?: ComboWindowRuntime;
-  readonly queryTargets?: (
-    query: CompiledTargetQuery,
-    context: CombatOperationContext,
-  ) => RuntimeTargetGroup;
+  readonly queryTargets?: QueryCombatTargets;
   readonly frame?: () => number;
   /** 图光环复用 Buff 实例管线；接口只处理影响，不创建子动作或生命周期。 */
   readonly aura?: AuraInfluenceOperations;
@@ -277,15 +267,22 @@ export interface CombatOperationExecutor {
     readonly frame: () => number;
     readonly receiptCount: () => number;
   };
-  /** 当前执行链使用的动作数据和固定槽目录；回调子技能据此共享同一宿主。 */
-  readonly operationHost?: {
-    readonly state: CombatOperationHostState;
-    readonly programs: CombatOperationPrograms;
-  };
-  prepare?(step: ResolvedCombatOperationStep, context: CombatOperationContext): void;
-  execute(step: ResolvedCombatOperationStep, context?: CombatOperationContext): boolean;
-  end?(step: ResolvedCombatOperationStep, context?: CombatOperationContext): void;
-  evaluate(condition: CompiledCondition, context?: CombatOperationContext): boolean;
+  prepare?: (
+    step: ResolvedCombatOperationStep,
+    context: CombatOperationContext,
+    data?: OperationStepData,
+  ) => void;
+  execute: (
+    step: ResolvedCombatOperationStep,
+    context?: CombatOperationContext,
+    data?: OperationStepData,
+  ) => boolean;
+  end?: (
+    step: ResolvedCombatOperationStep,
+    context?: CombatOperationContext,
+    data?: OperationStepData,
+  ) => void;
+  evaluate: (condition: CompiledCondition, context?: CombatOperationContext) => boolean;
 }
 
 /**
@@ -304,7 +301,7 @@ export interface SkillRuntimeHostIdentity {
   readonly semanticEventOwnerOperatorId?: string;
 }
 
-type SkillRuntimeDependencies = {
+export interface SkillRuntimeDependencies {
   /** 实体子技能的初始动作目标及直属 Buff 寿命归属。 */
   readonly currentTarget?: RuntimeTargetRef;
   readonly addAbilityChildBuff?: (child: BuffApplicationHandle) => void;
@@ -316,7 +313,7 @@ type SkillRuntimeDependencies = {
     costs: readonly CompiledSkillExecutionProgram['costs'][number][],
   ) => readonly CompiledSkillExecutionProgram['costs'][number][];
   readonly receipt: CombatReceiptSink;
-  readonly operations: CombatOperationExecutor;
+  readonly createOperations: () => CombatOperationExecutor;
   readonly allocateSkillCastId: () => number;
   readonly semanticEvents?: CombatSemanticEventRuntime;
   /** 干员实体级黑板由同一能力系统下的所有技能共享，技能 direct blackboard 仅回退读取它。 */
@@ -337,26 +334,39 @@ type SkillRuntimeDependencies = {
   readonly launchProjectile?: LaunchProjectile;
   readonly createCallbackSkillHost?: CallbackSkillHostFactory;
   readonly hostIdentity?: SkillRuntimeHostIdentity;
-  readonly damageSnapshotProgram?: DamageCalculationSnapshotProgram;
   /** 干员技能使用战斗账本；零费用实体技能传null，不拥有资源状态。 */
   readonly resources: CombatResources | null;
-  /** 必须与构造 operations 执行链时注入的状态是同一对象。 */
-  readonly operationState?: CombatOperationHostState;
-};
+}
+
+export interface RestoredSkill {
+  readonly state: SkillRuntimeState;
+  readonly resolveAttachedBuff: (reference: BuffReference) => BuffApplicationHandle | undefined;
+}
+
+/** 回调可能用同名变量覆盖程序默认值。没有来源的覆盖值也不能反推成技能倍率。 */
+function captureSkillInputs(program: CompiledSkillExecutionProgram, supplied?: ActionBlackboard) {
+  if (!supplied) return { initialBlackboard: { ...program.initialBlackboard } };
+  const inheritedCalculations = new Map<string, ActionValueCalculation | null>();
+  for (const [key, value] of supplied.runtimeState.values) {
+    if (typeof value !== 'number') continue;
+    const source = supplied.getValueCalculation(key);
+    inheritedCalculations.set(key, source?.result === value ? source : null);
+  }
+  return {
+    initialBlackboard: { ...program.initialBlackboard, ...supplied.snapshot() },
+    inheritedCalculations,
+  };
+}
 
 /** 一次编译后技能的有状态实例；创建后只用于一场战斗。 */
 export class SkillRuntime {
   readonly runtimeState: SkillRuntimeState;
   readonly #program: CompiledSkillExecutionProgram;
   readonly #dependencies: SkillRuntimeDependencies;
-  readonly #context: CombatExecutionContext = {};
   readonly #blackboard: ActionBlackboard;
-  readonly #initialBlackboard: ReturnType<ActionBlackboard['snapshot']>;
-  readonly #initialBlackboardCalculations: Readonly<Record<string, ActionValueCalculation>>;
   readonly #execution: ReturnType<typeof createSkillExecutionState>;
   readonly #targetContext: RuntimeTargetContext;
-  readonly #operationContext: CombatOperationContext;
-  readonly #sequenceRuntime: CombatActionSequenceRuntime;
+  #actions?: CombatActionSequenceRuntime;
   readonly #cooldown: SkillCooldown;
   readonly #advancesCooldown: boolean;
   #timeline: TimelineActionProcessor | null = null;
@@ -369,11 +379,7 @@ export class SkillRuntime {
   constructor(
     program: CompiledSkillExecutionProgram,
     dependencies: SkillRuntimeDependencies,
-    restored?: {
-      readonly state: SkillRuntimeState;
-      readonly damageSnapshotProgram: DamageCalculationSnapshotProgram;
-      readonly resolveAttachedBuff: (reference: BuffReference) => BuffApplicationHandle | undefined;
-    },
+    restored?: RestoredSkill,
   ) {
     this.#program = program;
     this.#dependencies = dependencies;
@@ -402,45 +408,6 @@ export class SkillRuntime {
         ? dependencies.actionBlackboard
         : ActionBlackboard.bindRuntimeState(restored.state.blackboard)) ??
       new ActionBlackboard(undefined, dependencies.entityBlackboard);
-    const suppliedBlackboard = restored === undefined ? this.#blackboard.snapshot() : {};
-    this.#initialBlackboard = restored?.state.initialBlackboard ?? {
-      ...program.initialBlackboard,
-      ...suppliedBlackboard,
-    };
-    this.#initialBlackboardCalculations =
-      restored?.state.initialBlackboardCalculations ??
-      Object.fromEntries(
-        Object.entries(this.#initialBlackboard).flatMap(([key, value]) => {
-          if (typeof value !== 'number') return [];
-          const inherited = Object.hasOwn(suppliedBlackboard, key)
-            ? this.#blackboard.getValueCalculation(key)
-            : undefined;
-          if (inherited !== undefined && inherited.result === value) return [[key, inherited]];
-          if (
-            Object.hasOwn(suppliedBlackboard, key) ||
-            !Object.hasOwn(program.initialBlackboard, key) ||
-            program.initialBlackboard[key] !== value
-          )
-            return [];
-          return [
-            [
-              key,
-              {
-                operation: 'assign',
-                left: 0,
-                right: value,
-                result: value,
-                sourceKind: 'skillBlackboard',
-                sourceSkillId: program.skillId,
-                ...(program.skillLevel === undefined
-                  ? {}
-                  : { sourceSkillLevel: program.skillLevel }),
-                sourceKey: key,
-              } satisfies ActionValueCalculation,
-            ],
-          ];
-        }),
-      );
     if (
       dependencies.resources !== null &&
       this.#hostIdentity.actionOwnerAbilityEntity !== undefined
@@ -458,24 +425,64 @@ export class SkillRuntime {
     if (restored !== undefined && this.#cooldown.runtimeState !== restored.state.cooldown)
       throw new Error('restored skill must use the restored shared cooldown');
     this.#advancesCooldown = dependencies.advancesCooldown ?? true;
+    this.runtimeState = restored?.state ?? {
+      castId,
+      markedCanDash: false,
+      markedCanInterrupt: false,
+      execution: this.#execution,
+      blackboard: this.#blackboard.runtimeState,
+      ...captureSkillInputs(program, dependencies.actionBlackboard),
+      cooldown: this.#cooldown.runtimeState,
+      sequenceHost: createActionSequenceHostState(),
+      timeline: null,
+    };
+    if (restored !== undefined) {
+      for (const [key, reference] of this.#execution.attachedBuffs) {
+        const binding = restored.resolveAttachedBuff(reference);
+        if (
+          buffReferenceKey(reference) !== key ||
+          (binding !== undefined && buffReferenceKey(binding.reference) !== key)
+        )
+          throw new Error(`restored attached Buff ${key} has a different identity`);
+        this.#attachedBuffBindings.set(key, binding ?? null);
+      }
+      if (restored.state.timeline !== null)
+        this.#timeline = this.#createTimeline(restored.state.timeline);
+    }
+  }
+
+  // 切面中的已结束技能仍保留身份和冷却。只有运行中的时间线或后续调用需要动作执行器。
+  get #sequenceRuntime(): CombatActionSequenceRuntime {
+    return (this.#actions ??= new CombatActionSequenceRuntime(
+      this.#dependencies.createOperations(),
+      this.#createOperationContext(),
+      {
+        stepReached: step => this.record('CombatStepReached', { kind: step.kind }),
+        conditionEvaluated: (condition, passed) =>
+          this.record('CombatConditionEvaluated', { kind: condition.kind, passed }),
+      },
+      this.#dependencies.semanticEvents,
+      this.#hostIdentity.semanticEventOwnerOperatorId,
+      this.runtimeState.sequenceHost,
+    ));
+  }
+
+  #createOperationContext(): CombatOperationContext {
+    const dependencies = this.#dependencies;
     const runtime = this;
-    this.#operationContext = {
-      executingSkillElement: program.element,
+    return {
+      executingSkillElement: this.#program.element,
       skillExecution: this.#execution,
       currentTarget: dependencies.currentTarget,
       addAbilityChildBuff: dependencies.addAbilityChildBuff,
       blackboard: this.#blackboard,
-      damageCalculationSnapshots: new DamageCalculationSnapshots(
-        restored?.damageSnapshotProgram ?? dependencies.damageSnapshotProgram,
-        restored?.state.damageSnapshots,
-      ),
       targetContext: this.#targetContext,
       get actionInputTargets() {
         return runtime.#execution.inputTargets;
       },
       actionOwnerId: this.#hostIdentity.actionOwnerId,
       actionSourceId: this.#hostIdentity.actionSourceId,
-      executionActionId: castId ?? this.#program.skillId,
+      executionActionId: this.runtimeState.castId ?? this.#program.skillId,
       ...(this.#hostIdentity.actionOwnerAbilityEntity === undefined
         ? {}
         : { actionOwnerAbilityEntity: this.#hostIdentity.actionOwnerAbilityEntity }),
@@ -514,9 +521,9 @@ export class SkillRuntime {
         // Reset 在施放正式开始前执行，只能读取本次准备的来源，不能读取上一轮施放。
         if (
           runtime.#execution.state !== 'casting' &&
-          runtime.#execution.preparedSkillCastInfo !== undefined
+          runtime.#execution.prepared?.inheritedSkillCastInfo !== undefined
         )
-          return runtime.#execution.preparedSkillCastInfo;
+          return runtime.#execution.prepared?.inheritedSkillCastInfo;
         return runtime.#execution.skillCastId === 0 ? undefined : runtime.skillCastInfo;
       },
       overrideEnvironmentSkillCastInfo: info => {
@@ -540,59 +547,6 @@ export class SkillRuntime {
         transition.attachBuffToNextSkill(buff);
       },
     };
-    this.#sequenceRuntime = new CombatActionSequenceRuntime(
-      dependencies.operations,
-      this.#operationContext,
-      {
-        stepReached: step => this.record('CombatStepReached', { kind: step.kind }),
-        conditionEvaluated: (condition, passed) =>
-          this.record('CombatConditionEvaluated', { kind: condition.kind, passed }),
-      },
-      dependencies.semanticEvents,
-      this.#hostIdentity.semanticEventOwnerOperatorId,
-      restored?.state.sequenceHost,
-    );
-    const operationState =
-      restored?.state.operations ?? dependencies.operationState ?? createCombatOperationHostState();
-    if (
-      restored !== undefined &&
-      dependencies.operationState !== undefined &&
-      dependencies.operationState !== restored.state.operations
-    ) {
-      throw new Error('restored skill must use the restored operation host state');
-    }
-    this.runtimeState = restored?.state ?? {
-      castId,
-      markedCanDash: false,
-      markedCanInterrupt: false,
-      execution: this.#execution,
-      blackboard: this.#blackboard.runtimeState,
-      initialBlackboard: this.#initialBlackboard,
-      initialBlackboardCalculations: this.#initialBlackboardCalculations,
-      cooldown: this.#cooldown.runtimeState,
-      sequenceHost: this.#sequenceRuntime.sequenceHostState,
-      damageSnapshots: this.#operationContext.damageCalculationSnapshots!.runtimeState,
-      operations: operationState,
-      timeline: null,
-    };
-    if (restored !== undefined) {
-      for (const [key, reference] of this.#execution.attachedBuffs) {
-        const binding = restored.resolveAttachedBuff(reference);
-        if (
-          buffReferenceKey(reference) !== key ||
-          (binding !== undefined && buffReferenceKey(binding.reference) !== key)
-        )
-          throw new Error(`restored attached Buff ${key} has a different identity`);
-        this.#attachedBuffBindings.set(key, binding ?? null);
-      }
-      if (restored.state.timeline !== null)
-        this.#timeline = this.#createTimeline(restored.state.timeline);
-    }
-  }
-
-  /** 固定动作到快照槽位的映射由分支共用，不能跟随状态复制后重新编号。 */
-  get damageSnapshotProgram(): DamageCalculationSnapshotProgram {
-    return this.#operationContext.damageCalculationSnapshots!.program;
   }
 
   get state(): RuntimeSkillState {
@@ -698,7 +652,10 @@ export class SkillRuntime {
   }
 
   get activeAllowedNextSkillIds(): readonly string[] {
-    return [...this.#execution.allowedNextSkillPacks.values()].flat();
+    const packs = this.#execution.allowedNextSkillPacks;
+    if (packs.size === 0) return [];
+    if (packs.size === 1) return [...packs.values().next().value!];
+    return [...packs.values()].flat();
   }
 
   get basicAttackMappings(): ReadonlyMap<number, RegisteredBasicAttackMapping> {
@@ -740,81 +697,51 @@ export class SkillRuntime {
   }
 
   get processingSkillCastId(): number | undefined {
-    return this.#execution.preparedSkillCastId || this.#execution.skillCastId || undefined;
+    return this.#execution.prepared?.skillCastId || this.#execution.skillCastId || undefined;
   }
 
   get operations(): CombatOperationExecutor {
-    return this.#dependencies.operations;
+    return this.#sequenceRuntime.operations;
   }
 
   get operationContext(): CombatOperationContext {
-    return this.#operationContext;
+    return this.#sequenceRuntime.context;
   }
 
   canStart(): boolean {
     return this.#execution.state !== 'casting';
   }
 
-  prepareStartBlackboard(values: Readonly<Record<string, number>>): void {
-    if (this.#execution.state === 'casting') {
-      throw new Error(`skill '${this.#program.skillId}' is already casting`);
-    }
-    this.#execution.preparedStartBlackboard = Object.freeze({ ...values });
-  }
-
-  prepareAfterCastStart(preparation: SkillCastStartPreparation): void {
+  /** 每次准备都替换完整输入。切面只保留本次已经选定的目标与黑板。 */
+  prepareCastInput(input: SkillCastInput): void {
     if (!this.canStart()) throw new Error(`skill '${this.skillId}' is already casting`);
-    this.#execution.preparedCastStart = structuredClone(preparation);
-  }
-
-  prepareSkillCastId(skillCastId: number): void {
-    if (this.#execution.state === 'casting') {
-      throw new Error(`skill '${this.#program.skillId}' is already casting`);
-    }
-    if (!Number.isSafeInteger(skillCastId) || skillCastId <= 0) {
+    const { inheritedSkillCastInfo: inherited, initialBlackboard, afterCastStart } = input;
+    const skillCastId = inherited?.skillCastId ?? input.skillCastId;
+    if (skillCastId !== undefined && (!Number.isSafeInteger(skillCastId) || skillCastId <= 0))
       throw new RangeError('prepared skill cast id must be a positive safe integer');
-    }
-    this.#execution.preparedSkillCastId = skillCastId;
-  }
+    if (input.skillCastId !== undefined && input.skillCastId !== skillCastId)
+      throw new Error('prepared skill cast id disagrees with inherited skill cast id');
 
-  prepareCastInput(input: {
-    readonly skipApplyCost: boolean;
-    readonly inputTarget?: RuntimeTargetRef | null;
-    readonly inputTargets?: readonly RuntimeTargetRef[];
-    readonly allowMultiInputTarget?: boolean;
-    readonly inheritedSkillCastInfo?: CombatSkillCastInfo;
-    readonly producedBy?: CombatObjectRef;
-  }): void {
-    if (this.#execution.state === 'casting') {
-      throw new Error(`skill '${this.#program.skillId}' is already casting`);
-    }
-    const inherited = input.inheritedSkillCastInfo;
-    if (inherited !== undefined) {
-      if (!Number.isSafeInteger(inherited.skillCastId) || inherited.skillCastId <= 0) {
-        throw new RangeError('inherited skill cast id must be a positive safe integer');
-      }
-      this.#execution.preparedSkillCastInfo = { ...inherited };
-      this.#execution.preparedSkillCastId = inherited.skillCastId;
-    }
-    this.#execution.preparedSkipApplyCost = input.skipApplyCost;
-    const targets = input.inputTargets ?? (input.inputTarget == null ? [] : [input.inputTarget]);
-    this.#execution.preparedInputTargets = (
-      input.allowMultiInputTarget ? targets : targets.slice(0, 1)
-    ).map(target => ({ ...target }));
-    this.#execution.preparedProducer = input.producedBy;
-  }
-
-  /** 时间轴声明的玩家操作即使原生门槛不满足也继续执行，并按旧版展示规则扣费。 */
-  prepareForcedTimelineCast(): void {
-    if (this.#execution.state === 'casting') {
-      throw new Error(`skill '${this.#program.skillId}' is already casting`);
-    }
-    this.#execution.preparedForceTimelinePayment = true;
+    // 未提交目标时保持 undefined，显式空目标需要覆盖上一次的结果。
+    const targets =
+      input.inputTargets ??
+      ('inputTarget' in input ? (input.inputTarget ? [input.inputTarget] : []) : undefined);
+    this.#execution.prepared = {
+      skillCastId,
+      inheritedSkillCastInfo: inherited && { ...inherited },
+      initialBlackboard: initialBlackboard && Object.freeze({ ...initialBlackboard }),
+      afterCastStart: afterCastStart && structuredClone(afterCastStart),
+      skipApplyCost: input.skipApplyCost,
+      forceTimelinePayment: input.forceTimelinePayment,
+      producedBy: input.producedBy && { ...input.producedBy },
+      inputTargets: (input.allowMultiInputTarget ? targets : targets?.slice(0, 1))?.map(target => ({
+        ...target,
+      })),
+    };
   }
 
   attachBuffToCast(skillCastId: number, buff: BuffApplicationHandle): void {
-    const currentCastId = this.#execution.preparedSkillCastId || this.#execution.skillCastId;
-    if (skillCastId <= 0 || skillCastId !== currentCastId) {
+    if (skillCastId <= 0 || skillCastId !== this.processingSkillCastId) {
       throw new Error('cannot attach a Buff using a stale skill cast context');
     }
     // 原生 Skill.AttachBuff 按实例去重，并保留首次附着顺序。
@@ -858,19 +785,11 @@ export class SkillRuntime {
     ) {
       return false;
     }
-    this.#blackboard.restore(
-      this.#initialBlackboard,
-      undefined,
-      this.#initialBlackboardCalculations,
-    );
-    this.#blackboard.assign(this.#execution.preparedStartBlackboard);
+    this.#restoreBlackboard();
     this.#targetContext.clear();
-    this.#operationContext.damageCalculationSnapshots!.clear();
     if (route.asSkillCast) {
       this.#execution.skillCastId =
-        this.#execution.preparedSkillCastId === 0
-          ? this.#dependencies.allocateSkillCastId()
-          : this.#execution.preparedSkillCastId;
+        this.#execution.prepared?.skillCastId ?? this.#dependencies.allocateSkillCastId();
       if (!Number.isSafeInteger(this.#execution.skillCastId) || this.#execution.skillCastId <= 0)
         throw new RangeError('allocated skill cast id must be a positive safe integer');
       this.#execution.nonReturnedSpCost = 0;
@@ -880,11 +799,11 @@ export class SkillRuntime {
     // 旁路不启动候选技能；为这次同步执行固定快照施法身份，不能把一个事后会
     // 回落到候选技能的 getter 泄漏给操作执行器。
     const routeContext: CombatOperationContext = {
-      ...this.#operationContext,
+      ...this.operationContext,
       skillCastInfo,
     };
     if (route.condition !== undefined) {
-      const passed = this.#dependencies.operations.evaluate(route.condition, routeContext);
+      const passed = this.operations.evaluate(route.condition, routeContext);
       this.record('CombatConditionEvaluated', { kind: route.condition.kind, passed });
       if (!passed) return false;
     }
@@ -895,7 +814,7 @@ export class SkillRuntime {
         // 旁路不调用 beginSkillCast，扣费策略必须读取本次输入，不能沿用上次施法状态。
         this.#applyCost(true, {
           preparationCast: this.#dependencies.clock.frame < 0,
-          forceTimelinePayment: this.#execution.preparedForceTimelinePayment,
+          forceTimelinePayment: this.#execution.prepared?.forceTimelinePayment ?? false,
         });
       }
       // 施法旁路的 Buff 必须继承扣费后的施法快照；条件检查时尚未支付费用。
@@ -903,20 +822,46 @@ export class SkillRuntime {
       const executionContext = route.asSkillCast
         ? { ...routeContext, skillCastInfo: this.skillCastInfo }
         : routeContext;
-      this.#sequenceRuntime
-        .createSequence(route.sequence, executionContext)
-        .executeInstant(this.#context);
+      this.#sequenceRuntime.createSequence(route.sequence, executionContext).executeInstant();
       this.record('SkillSwitchedToBuff', { asSkillCast: route.asSkillCast });
       if (route.asSkillCast) this.#emitSkillEnd();
     };
     // 非施法旁路仍处理当前技能；只有 AsSkillCast 临时覆盖至自身，包含结束事件。
     if (route.asSkillCast) withProcessingSkill(executeRoute);
     else executeRoute();
-    this.#execution.preparedStartBlackboard = {};
-    this.#execution.preparedSkillCastId = 0;
-    this.#execution.preparedCastStart = undefined;
-    this.#execution.preparedForceTimelinePayment = false;
+    this.#execution.prepared = undefined;
     return true;
+  }
+
+  /** 技能表中的来源由程序和初值决定，只在实际施放时建立一次。 */
+  #restoreBlackboard(): void {
+    const { initialBlackboard, inheritedCalculations } = this.runtimeState;
+    this.#blackboard.restore(initialBlackboard);
+    const state = this.#blackboard.runtimeState;
+    for (const [key, value] of state.values) {
+      if (typeof value !== 'number') continue;
+      const inherited = inheritedCalculations?.get(key);
+      if (inherited === null) continue;
+      (state.valueCalculations ??= new Map()).set(
+        key,
+        inherited
+          ? limitValueCalculation(inherited)
+          : {
+              operation: 'assign',
+              left: 0,
+              right: value,
+              result: value,
+              sourceKind: 'skillBlackboard',
+              sourceSkillId: this.#program.skillId,
+              ...(this.#program.skillLevel === undefined
+                ? {}
+                : { sourceSkillLevel: this.#program.skillLevel }),
+              sourceKey: key,
+            },
+      );
+    }
+    const overrides = this.#execution.prepared?.initialBlackboard;
+    if (overrides) this.#blackboard.assign(overrides);
   }
 
   #reserveCastCooldown(): void {
@@ -932,7 +877,7 @@ export class SkillRuntime {
     if (this.#execution.state === 'casting')
       throw new Error(`skill '${this.#program.skillId}' is casting`);
     this.#reserveCastCooldown();
-    if (!this.#execution.preparedSkipApplyCost) {
+    if (!this.#execution.prepared?.skipApplyCost) {
       const startCosts = this.#resolvedCosts();
       if (!this.#canPay(startCosts))
         this.#recordCostUnavailable('SkillCostUnavailableAtStart', startCosts);
@@ -941,28 +886,19 @@ export class SkillRuntime {
     this.runtimeState.markedCanDash = false;
     this.runtimeState.markedCanInterrupt = false;
     this.#timeline = this.#createTimeline();
-    this.#blackboard.restore(
-      this.#initialBlackboard,
-      undefined,
-      this.#initialBlackboardCalculations,
-    );
+    this.#restoreBlackboard();
     this.#targetContext.clear();
-    this.#blackboard.assign(this.#execution.preparedStartBlackboard);
-    this.#execution.preparedStartBlackboard = {};
     this.runtimeState.timeline = this.#timeline.runtimeState;
     // Reset 也可能读取动作输入；旧技能已结束，此处才切换到新请求的目标。
-    this.#execution.inputTargets = this.#execution.preparedInputTargets;
-    this.#operationContext.damageCalculationSnapshots!.clear();
-    this.#timeline.reset(this.#context);
-    beginSkillCast(this.#execution, this.#dependencies.clock.frame, () =>
+    this.#execution.inputTargets = this.#execution.prepared?.inputTargets;
+    this.#timeline.reset();
+    const prepared = beginSkillCast(this.#execution, this.#dependencies.clock.frame, () =>
       this.#dependencies.allocateSkillCastId(),
     );
-    this.record('SkillStarted', undefined, undefined, this.#execution.preparedProducer);
-    this.#execution.preparedProducer = undefined;
-    const afterCastStart = this.#execution.preparedCastStart;
-    this.#execution.preparedCastStart = undefined;
+    this.record('SkillStarted', undefined, undefined, prepared?.producedBy);
+    const afterCastStart = prepared?.afterCastStart;
     if (afterCastStart !== undefined)
-      applySkillCastStartPreparation(afterCastStart, this.#operationContext);
+      applySkillCastStartPreparation(afterCastStart, this.operationContext);
     // 原生 `TryCastSkill` 会立即执行一次 `OnTick(0, 0)`。
     this.#tick(0);
     return true;
@@ -995,7 +931,7 @@ export class SkillRuntime {
         this.#execution.executedExclusiveCallback = true;
         this.#dependencies.onSkillExclusiveTimeExecuted?.(this.transitionSkillId);
       }
-      this.#timeline?.tick(frame, delta, this.#context);
+      this.#timeline?.tick(frame, delta);
     },
     advanceCooldown: delta => this.#cooldown.advance(delta),
     cooldownReady: () => this.record('SkillCooldownReady'),
@@ -1017,41 +953,45 @@ export class SkillRuntime {
   }
 
   end(): void {
-    if (this.#execution.state !== 'casting') return;
-    const attachedAtEnd = this.#captureAttachedBuffs();
-    endSkillExecution(this.#execution, {
-      endTimeline: frame => this.#timeline?.end(frame, this.#context),
-      finishAttached: () => this.#finishAttachedBuffs(attachedAtEnd),
-      finishCooldown: () => this.#cooldown.finishCast(),
-      cooldownRefunded: () => this.record('SkillCooldownRefunded'),
-      recordEnded: () => this.record('SkillEnded'),
-      emitEnded: () => this.#emitSkillEnd(),
-    });
+    this.#finish();
   }
 
   interrupt(reason: RuntimeSkillInterruptReason, transition?: RuntimeSkillTransition): void {
-    if (this.#execution.state !== 'casting') return;
+    const previous = this.#pendingTransition;
     this.#pendingTransition = transition ?? null;
-    const attachedAtEnd = this.#captureAttachedBuffs();
     try {
-      endSkillExecution(this.#execution, {
-        endTimeline: frame => this.#timeline?.end(frame, this.#context),
-        finishAttached: () => this.#finishAttachedBuffs(attachedAtEnd),
-        finishCooldown: () => this.#cooldown.finishCast(),
-        cooldownRefunded: () => this.record('SkillCooldownRefunded'),
-        recordEnded: () =>
+      this.#finish(reason);
+    } finally {
+      this.#pendingTransition = previous;
+    }
+  }
+
+  #finish(reason?: RuntimeSkillInterruptReason): void {
+    if (this.#execution.state !== 'casting') return;
+    const attachedAtEnd = this.#captureAttachedBuffs();
+    const nextCastId = this.#pendingTransition?.nextCastId;
+    endSkillExecution(this.#execution, {
+      endTimeline: frame => this.#timeline?.end(frame),
+      finishAttached: () => this.#finishAttachedBuffs(attachedAtEnd),
+      finishCooldown: () => this.#cooldown.finishCast(),
+      cooldownRefunded: () => this.record('SkillCooldownRefunded'),
+      recordEnded: () => {
+        // 时间线只属于本次施放。结束通知可以同步重开技能，必须在发布前释放旧序列。
+        this.#timeline = null;
+        this.runtimeState.timeline = null;
+        if (reason === undefined) this.record('SkillEnded');
+        else
           this.record('SkillInterrupted', {
             reason,
-            ...(transition?.nextCastId === undefined ? {} : { nextCastId: transition.nextCastId }),
-          }),
-        emitEnded: () => {
+            ...(nextCastId === undefined ? {} : { nextCastId }),
+          });
+      },
+      emitEnded: () => {
+        if (reason !== undefined)
           this.#dependencies.emitSkillInterrupted?.({ ...this.#skillEventPayload(), reason });
-          this.#emitSkillEnd();
-        },
-      });
-    } finally {
-      this.#pendingTransition = null;
-    }
+        this.#emitSkillEnd();
+      },
+    });
   }
 
   record(
@@ -1060,19 +1000,22 @@ export class SkillRuntime {
     targetId?: string,
     producedBy?: CombatObjectRef,
   ): void {
-    this.#dependencies.receipt.record({
-      frame: this.#dependencies.clock.frame,
-      time: this.#dependencies.clock.time,
-      event,
-      sourceId: this.#hostIdentity.eventSourceId,
-      ...(producedBy === undefined ? {} : { producedBy }),
-      ...(targetId === undefined ? {} : { targetId }),
-      data: {
-        skillId: this.#program.skillId,
-        ...(this.castId === undefined ? {} : { castId: this.castId }),
-        ...data,
+    this.#dependencies.receipt.record(
+      {
+        frame: this.#dependencies.clock.frame,
+        time: this.#dependencies.clock.time,
+        event,
+        sourceId: this.#hostIdentity.eventSourceId,
+        ...(producedBy === undefined ? {} : { producedBy }),
+        ...(targetId === undefined ? {} : { targetId }),
+        data: {
+          skillId: this.#program.skillId,
+          ...(this.castId === undefined ? {} : { castId: this.castId }),
+          ...data,
+        },
       },
-    });
+      'take',
+    );
   }
 
   #tick(deltaTime: number): void {
@@ -1143,28 +1086,11 @@ export class SkillRuntime {
       this.#execution.nonReturnedSpCost = payment.nonReturnedSpCost;
     for (const change of payment.changes) {
       if (change.resource === 'sp') {
-        this.record('SpChanged', {
-          recipient: 'team',
-          baseValue: change.baseValue,
-          requestedValue: change.requestedValue,
-          actualValue: change.actualValue,
-          previousValue: change.previousValue,
-          currentValue: change.currentValue,
-        });
+        const { resource, ...values } = change;
+        this.record('SpChanged', { recipient: 'team', ...values });
       } else {
-        this.record(
-          'UltimateEnergyChanged',
-          {
-            recipient: 'operator',
-            baseValue: change.baseValue,
-            requestedValue: change.requestedValue,
-            applied: change.applied,
-            actualValue: change.actualValue,
-            previousValue: change.previousValue,
-            currentValue: change.currentValue,
-          },
-          change.operatorId,
-        );
+        const { resource, operatorId, ...values } = change;
+        this.record('UltimateEnergyChanged', { recipient: 'operator', ...values }, operatorId);
       }
     }
     this.record('SkillCostApplied', {
@@ -1194,11 +1120,7 @@ export class SkillRuntime {
       this.#program.naturalDurationFrames,
       () => {
         // 原生允许 epsilon 内的微小回拨；它不会重新执行已过的调度项。
-        timeline.jumpTo(
-          destinationFrame,
-          Math.min(destinationFrame, this.#execution.passedFrames),
-          this.#context,
-        );
+        timeline.jumpTo(destinationFrame, Math.min(destinationFrame, this.#execution.passedFrames));
         this.#execution.passedFrames = destinationFrame;
         this.record('SkillTimelineJumped', { destinationFrame });
       },

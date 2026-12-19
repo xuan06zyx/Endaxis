@@ -1,15 +1,15 @@
+import { defineActionParser } from './actionParser.ts';
 import type { NativeSkillType } from '../../../../packages/game-data-contract/src/index.ts';
 import type { KnownNativeActionLeafSource } from './actionLeaf.ts';
-import { parseAdvancedBuffFinishActionSource } from './buffActions.ts';
 import {
   parseNativeSequenceSource,
   type NativeLeafParser,
   type NativeSequenceSource,
 } from './controlFlow.ts';
-import { parseFinishOwnerActionSource } from './lifecycleActions.ts';
 import {
   requireArray,
   requireBoolean,
+  requireActionRecord,
   requireExactFields,
   requireInteger,
   requireNamedOrInteger,
@@ -22,152 +22,52 @@ import {
 } from './primitives.ts';
 import { parseScalarSource, type BlackboardLevelValues, type ScalarSource } from './scalar.ts';
 import { parseTargetReferenceSource, type TargetReferenceSource } from './target.ts';
-import { parseTargetGroupActionSource } from './targetGroup.ts';
 import { parseTimeDilationCurveKeys } from './timeDilationActions.ts';
 
-export interface PlaySoundActionSource {
-  readonly kind: 'playSound';
-  readonly soundEvent: string;
-  readonly stopOnEnd: boolean;
-  readonly stopFadeDurationMilliseconds: number;
-  readonly canInterruptTimeMilliseconds: number;
-  readonly interruptFadeDurationMilliseconds: number;
-  readonly jumpToWhenPlayMilliseconds: number;
-  readonly useTemporaryEmitter: boolean;
-  readonly target: TargetReferenceSource;
-  readonly mountPoint: string | number;
-  readonly followMountPoint: boolean;
-  readonly useWeaponMountPoint: boolean;
-  readonly weaponIndex: number;
-  readonly weaponMountPoint: string | number;
-  readonly useTimeDilationPauseAndSeek: boolean;
-  readonly timeDilationPauseThreshold: number;
-  readonly timeDilationSeekThreshold: number;
-  readonly timeDilationFadeOutDurationMilliseconds: number;
-  readonly timeDilationFadeInDurationMilliseconds: number;
-}
+export type PlaySoundActionSource = ReturnType<typeof parsePlaySoundActionSource>;
 
-export interface ShowSquadTipsActionSource {
-  readonly kind: 'showSquadTips';
-  readonly textId: string;
-}
+export type ShowSquadTipsActionSource = ReturnType<typeof parseShowSquadTipsActionSource>;
 
-export interface RewardComboStateActionSource {
-  readonly kind: 'rewardComboState';
-  readonly target: TargetReferenceSource;
-  readonly enabled: boolean;
-  readonly finishByAction: boolean;
-}
+export type RewardComboStateActionSource = ReturnType<typeof parseRewardComboStateActionSource>;
 
 /** 1.6.3：只写连携奖励表现标志；保留目标以供编译器证明返回值可安全省略。 */
-export function parseRewardComboStateActionSource(
-  value: unknown,
-  path: string,
-): RewardComboStateActionSource {
-  const action = requireRecord(value, path);
-  requireExactFields(
-    action,
-    new Set([...ACTION_META_FIELDS, 'target', 'isInRewardComboState', 'finishByAction']),
-    path,
-  );
-  return {
-    kind: 'rewardComboState',
-    target: parseTargetReferenceSource(action.target, `${path}.target`),
-    enabled: requireBoolean(action.isInRewardComboState, `${path}.isInRewardComboState`),
-    finishByAction: requireBoolean(action.finishByAction, `${path}.finishByAction`),
-  };
-}
+export const parseRewardComboStateActionSource = defineActionParser('rewardComboState', {
+  target: parseTargetReferenceSource,
+  enabled: ['isInRewardComboState', requireBoolean],
+  finishByAction: requireBoolean,
+});
 
 /** 1.6.3 只向 BattleManager 的队伍提示文本列表添加/移除条目。 */
-export function parseShowSquadTipsActionSource(
-  value: unknown,
-  path: string,
-): ShowSquadTipsActionSource {
-  const action = requireRecord(value, path);
-  requireExactFields(action, new Set([...ACTION_META_FIELDS, 'textId']), path);
-  return { kind: 'showSquadTips', textId: requireString(action.textId, `${path}.textId`) };
-}
+export const parseShowSquadTipsActionSource = defineActionParser('showSquadTips', {
+  textId: requireString,
+});
 
-export interface RefreshHeadBarShowHideActionSource {
-  readonly kind: 'refreshHeadBarShowHide';
-}
+export type RefreshHeadBarShowHideActionSource = ReturnType<
+  typeof parseRefreshHeadBarShowHideActionSource
+>;
 
 /** 原生仅发送头顶血条显示配置刷新事件。 */
-export function parseRefreshHeadBarShowHideActionSource(
-  value: unknown,
-  path: string,
-): RefreshHeadBarShowHideActionSource {
-  requireExactFields(requireRecord(value, path), new Set(ACTION_META_FIELDS), path);
-  return { kind: 'refreshHeadBarShowHide' };
-}
+export const parseRefreshHeadBarShowHideActionSource = defineActionParser(
+  'refreshHeadBarShowHide',
+  {},
+);
 
-export interface ShakeCountShieldUiActionSource {
-  readonly kind: 'shakeCountShieldUi';
-  readonly target: TargetReferenceSource;
-}
+export type ShakeCountShieldUiActionSource = ReturnType<typeof parseShakeCountShieldUiActionSource>;
 
 /** 1.6.3 仅在显示计数非零时通知 HUD 播放计数盾抖动。 */
-export function parseShakeCountShieldUiActionSource(
-  value: unknown,
-  path: string,
-): ShakeCountShieldUiActionSource {
-  const action = requireRecord(value, path);
-  requireExactFields(
-    action,
-    new Set([
-      '$type',
-      'isEnable',
-      'priorityLevel',
-      'priorityOffset',
-      'serverActionIndex',
-      'targetSetting',
-    ]),
-    path,
-  );
-  return {
-    kind: 'shakeCountShieldUi',
-    target: parseTargetReferenceSource(action.targetSetting, `${path}.targetSetting`),
-  };
-}
+export const parseShakeCountShieldUiActionSource = defineActionParser('shakeCountShieldUi', {
+  target: ['targetSetting', parseTargetReferenceSource],
+});
 
-export interface CountShieldUiActionSource {
-  readonly kind: 'countShieldUi';
-  readonly target: TargetReferenceSource;
-  readonly remove: boolean;
-  readonly maximum: ScalarSource;
-  readonly current: ScalarSource;
-}
+export type CountShieldUiActionSource = ReturnType<typeof parseCountShieldUiActionSource>;
 
 /** 1.6.3 CountShieldUIAction 只更新 AbilitySystem 的 uiMax/CurCountShield 与 HUD 通知。 */
-export function parseCountShieldUiActionSource(
-  value: unknown,
-  path: string,
-  blackboard: BlackboardLevelValues,
-): CountShieldUiActionSource {
-  const action = requireRecord(value, path);
-  requireExactFields(
-    action,
-    new Set([
-      '$type',
-      'isEnable',
-      'priorityLevel',
-      'priorityOffset',
-      'serverActionIndex',
-      'targetSetting',
-      'removeCountShieldUI',
-      'maxCountShield',
-      'curCountShield',
-    ]),
-    path,
-  );
-  return {
-    kind: 'countShieldUi',
-    target: parseTargetReferenceSource(action.targetSetting, `${path}.targetSetting`),
-    remove: requireBoolean(action.removeCountShieldUI, `${path}.removeCountShieldUI`),
-    maximum: parseScalarSource(action.maxCountShield, `${path}.maxCountShield`, blackboard),
-    current: parseScalarSource(action.curCountShield, `${path}.curCountShield`, blackboard),
-  };
-}
+export const parseCountShieldUiActionSource = defineActionParser('countShieldUi', {
+  target: ['targetSetting', parseTargetReferenceSource],
+  remove: ['removeCountShieldUI', requireBoolean],
+  maximum: ['maxCountShield', parseScalarSource],
+  current: ['curCountShield', parseScalarSource],
+});
 
 export interface SkillTypeMutationActionSource {
   readonly kind: 'skillTypeMutation';
@@ -233,8 +133,7 @@ export function parseHideHeadBarActionSource(
   value: unknown,
   path: string,
 ): HideHeadBarActionSource {
-  const action = requireRecord(value, path);
-  requireExactFields(action, new Set([...ACTION_META_FIELDS, 'target', 'finishByAction']), path);
+  const action = requireActionRecord(value, ['target', 'finishByAction'], path);
   const target = parseTargetReferenceSource(action.target, `${path}.target`);
   if (!isPlainTargetReference(target, 'Owner'))
     throw new Error(`${path}.target: head bar projection requires plain Owner`);
@@ -278,8 +177,7 @@ export interface OtherCameraPresentationActionSource {
     | 'operatorUiEvent'
     | 'specificLayerChangeNoop'
     | 'forceTargetInFightOmitted'
-    | 'interruptHenshinListenerOmitted'
-    | 'cutsceneCleanupListenerOmitted'
+    | 'autoLockTargetOmitted'
     | 'strafeMode'
     | 'bombClear'
     | 'skillTypeMutation'
@@ -298,43 +196,20 @@ export interface OtherCameraPresentationActionSource {
 }
 
 /** 汤芙亚专属 HUD 只订阅箭矢/能量 Buff；Buff 本身仍由正式战斗运行时维护。 */
-export function parseTyphoeaHudHintActionSource(
-  value: unknown,
-  path: string,
-): CameraPresentationActionSource {
-  const action = requireRecord(value, path);
-  requireExactFields(
-    action,
-    new Set([
-      '$type',
-      'isEnable',
-      'priorityLevel',
-      'priorityOffset',
-      'serverActionIndex',
-      'arrowBuffId',
-      'energyBuffId',
-    ]),
-    path,
-  );
-  requireNonEmptyString(action.arrowBuffId, `${path}.arrowBuffId`);
-  requireNonEmptyString(action.energyBuffId, `${path}.energyBuffId`);
-  return { kind: 'typhoeaHudHint' };
-}
+export const parseTyphoeaHudHintActionSource = defineActionParser(
+  'typhoeaHudHint',
+  {},
+  { arrowBuffId: requireNonEmptyString, energyBuffId: requireNonEmptyString },
+);
 
 /** 只驱动 Animator 的瞄准偏移层；完整校验字段后在无表现模拟中省略。 */
 export function parseAnimatorAimOffsetActionSource(
   value: unknown,
   path: string,
 ): CameraPresentationActionSource {
-  const action = requireRecord(value, path);
-  requireExactFields(
-    action,
-    new Set([
-      '$type',
-      'isEnable',
-      'priorityLevel',
-      'priorityOffset',
-      'serverActionIndex',
+  const action = requireActionRecord(
+    value,
+    [
       'aimOffsetType',
       'aimXParam',
       'aimYParam',
@@ -347,7 +222,7 @@ export function parseAnimatorAimOffsetActionSource(
       'blendIn',
       'blendOut',
       'duration',
-    ]),
+    ],
     path,
   );
   requireNonEmptyString(action.aimOffsetType, `${path}.aimOffsetType`);
@@ -370,70 +245,27 @@ export function parseAnimatorAimOffsetActionSource(
 }
 
 /** 队伍传送只修正空间位置；零距离模型中不改变伤害、资源、冷却或 Buff。 */
-export function parseTryToTeleportSquadActionSource(
-  value: unknown,
-  path: string,
-): CameraPresentationActionSource {
-  requireExactFields(
-    requireRecord(value, path),
-    new Set(['$type', 'isEnable', 'priorityLevel', 'priorityOffset', 'serverActionIndex']),
-    path,
-  );
-  return { kind: 'squadTeleportOmitted' };
-}
+export const parseTryToTeleportSquadActionSource = defineActionParser('squadTeleportOmitted', {});
 
 /**
  * 选择前闪、后闪或侧闪动画，并可把角色表现强制留在战斗待机；零空间战斗模拟不消费动画状态。
  * 字段仍完整校验，防止以后原生动作增加影响技能、Buff 或资源的参数却被静默忽略。
  */
-export function parsePlayPerfectDodgeAnimActionSource(
-  value: unknown,
-  path: string,
-): CameraPresentationActionSource {
-  const action = requireRecord(value, path);
-  requireExactFields(
-    action,
-    new Set([
-      '$type',
-      'isEnable',
-      'priorityLevel',
-      'priorityOffset',
-      'serverActionIndex',
-      'forceFightIdle',
-      'forceFightIdleDuration',
-    ]),
-    path,
-  );
-  requireBoolean(action.forceFightIdle, `${path}.forceFightIdle`);
-  requireNumber(action.forceFightIdleDuration, `${path}.forceFightIdleDuration`);
-  return { kind: 'perfectDodgeAnimationOmitted' };
-}
+export const parsePlayPerfectDodgeAnimActionSource = defineActionParser(
+  'perfectDodgeAnimationOmitted',
+  {},
+  { forceFightIdle: requireBoolean, forceFightIdleDuration: requireNumber },
+);
 
 /**
  * 极限闪避成功链把首次 Dash 动画参数改为 false。该参数只被 IFix 表现逻辑消费，
  * 零空间模拟没有动画状态；仍严格限制字段和值，避免把未来新增的战斗参数静默裁掉。
  */
-export function parseSetFirstDashParamActionSource(
-  value: unknown,
-  path: string,
-): CameraPresentationActionSource {
-  const action = requireRecord(value, path);
-  requireExactFields(
-    action,
-    new Set([
-      '$type',
-      'isEnable',
-      'priorityLevel',
-      'priorityOffset',
-      'serverActionIndex',
-      'isFirstDash',
-    ]),
-    path,
-  );
-  if (requireBoolean(action.isFirstDash, `${path}.isFirstDash`))
-    throw new Error(`${path}.isFirstDash: true branch has not been audited`);
-  return { kind: 'firstDashAnimationParameterOmitted' };
-}
+export const parseSetFirstDashParamActionSource = defineActionParser(
+  'firstDashAnimationParameterOmitted',
+  {},
+  { isFirstDash: requireBoolean },
+);
 
 /**
  * 1.4.4 ChangeSpecificLayerAction 的两个空 LayerMask 都会被 _GetLayer 解析为 -1，
@@ -443,19 +275,9 @@ export function parseNoopSpecificLayerChangeActionSource(
   value: unknown,
   path: string,
 ): CameraPresentationActionSource {
-  const action = requireRecord(value, path);
-  requireExactFields(
-    action,
-    new Set([
-      '$type',
-      'isEnable',
-      'priorityLevel',
-      'priorityOffset',
-      'serverActionIndex',
-      'targetSettings',
-      'originLayerMask',
-      'targetLayerMask',
-    ]),
+  const action = requireActionRecord(
+    value,
+    ['targetSettings', 'originLayerMask', 'targetLayerMask'],
     path,
   );
   parseTargetReferenceSource(action.targetSettings, `${path}.targetSettings`);
@@ -467,27 +289,33 @@ export function parseNoopSpecificLayerChangeActionSource(
 }
 
 /**
+ * BattleManager.SetMainTarget 不会覆盖手动锁定。排轴由主目标标记和在场顺序决定锁定，
+ * 只省略自动锁定的写回。供技能继续读取的目标组仍按原生条件重新选取。
+ */
+export function parseSetMainTargetActionSource(
+  value: unknown,
+  path: string,
+): CameraPresentationActionSource {
+  const action = requireActionRecord(value, ['mainTarget'], path);
+  const target = parseTargetReferenceSource(action.mainTarget, `${path}.mainTarget`);
+  if (
+    !target.targetGroupKey ||
+    !isPlainTargetReference({ ...target, targetGroupKey: '' }, 'Context')
+  ) {
+    throw new Error(`${path}.mainTarget: expected a named context target`);
+  }
+  return { kind: 'autoLockTargetOmitted', target };
+}
+
+/**
  * ForceTargetInFightAction 只改变敌方 AI/交战状态。Endaxis 的场景在技能执行前已经绑定战斗，
- * 且唯一木桩没有主动 AI；仅接纳没有目标组写入、随机选择或后处理的目标读取。
+ * 且木桩没有主动 AI；仅接纳没有目标组写入、随机选择或后处理的目标读取。
  */
 export function parseForceTargetInFightActionSource(
   value: unknown,
   path: string,
 ): CameraPresentationActionSource {
-  const action = requireRecord(value, path);
-  requireExactFields(
-    action,
-    new Set([
-      '$type',
-      'isEnable',
-      'priorityLevel',
-      'priorityOffset',
-      'serverActionIndex',
-      'attacker',
-      'target',
-    ]),
-    path,
-  );
+  const action = requireActionRecord(value, ['attacker', 'target'], path);
   const attacker = parseTargetReferenceSource(action.attacker, `${path}.attacker`);
   const target = parseTargetReferenceSource(action.target, `${path}.target`);
   const sourceToOwner =
@@ -514,208 +342,22 @@ export function parseForceTargetInFightActionSource(
   return { kind: 'forceTargetInFightOmitted', attacker, target };
 }
 
-/** 当前模拟不产生外部形态中断或受控标签；严格保留其唯一“结束自身形态 Buff”形状。 */
-export function parseInterruptHenshinTagListenerActionSource(
-  value: unknown,
-  path: string,
-  inheritedBlackboard: BlackboardLevelValues,
-): CameraPresentationActionSource {
-  const action = requireRecord(value, path);
-  requireExactFields(
-    action,
-    new Set([
-      '$type',
-      'isEnable',
-      'priorityLevel',
-      'priorityOffset',
-      'serverActionIndex',
-      'listenerType',
-      'predefinedQuery',
-      'customQuery',
-      'executeOnMatch',
-      'executeAction',
-    ]),
-    path,
-  );
-  if (
-    action.listenerType === 'CustomQuery' &&
-    action.predefinedQuery === 'None' &&
-    requireBoolean(action.executeOnMatch, `${path}.executeOnMatch`)
-  ) {
-    return parseArcaneCutsceneCleanupTagListener(action, path, inheritedBlackboard);
-  }
-  const predefinedQuery = requireString(action.predefinedQuery, `${path}.predefinedQuery`);
-  if (
-    requireString(action.listenerType, `${path}.listenerType`) !== 'PredefinedQuery' ||
-    (predefinedQuery !== 'InterruptHenshin' && predefinedQuery !== 'InImmobilized') ||
-    !requireBoolean(action.executeOnMatch, `${path}.executeOnMatch`)
-  ) {
-    throw new Error(`${path}: unsupported TagQueryListener projection`);
-  }
-  const customQuery = requireRecord(action.customQuery, `${path}.customQuery`);
-  requireExactFields(customQuery, new Set(['queryType', 'tags']), `${path}.customQuery`);
-  if (
-    requireString(customQuery.queryType, `${path}.customQuery.queryType`) !== 'HasAny' ||
-    requireArray(customQuery.tags, `${path}.customQuery.tags`).length !== 0
-  ) {
-    throw new Error(`${path}: predefined listener must have an empty custom query`);
-  }
-  const sequence = requireRecord(action.executeAction, `${path}.executeAction`);
-  requireExactFields(
-    sequence,
-    new Set(['actionData', 'onlyExecuteWhenSourceIsMainChar', 'onlyExecuteWhenSourceIsGuard']),
-    `${path}.executeAction`,
-  );
-  if (
-    requireBoolean(
-      sequence.onlyExecuteWhenSourceIsMainChar,
-      `${path}.executeAction.onlyExecuteWhenSourceIsMainChar`,
-    ) ||
-    requireBoolean(
-      sequence.onlyExecuteWhenSourceIsGuard,
-      `${path}.executeAction.onlyExecuteWhenSourceIsGuard`,
-    )
-  ) {
-    throw new Error(`${path}: guarded InterruptHenshin listener is unsupported`);
-  }
-  const children = requireArray(sequence.actionData, `${path}.executeAction.actionData`);
-  if (children.length !== 1) throw new Error(`${path}: expected one predefined-listener action`);
-  const finish = parseAdvancedBuffFinishActionSource(
-    children[0],
-    `${path}.executeAction.actionData[0]`,
-    inheritedBlackboard,
-  );
-  if (
-    finish.kind !== 'buffFinishByQuery' ||
-    finish.settings.checkType !== 'Id' ||
-    finish.settings.buffIds.length !== 1 ||
-    finish.settings.buffIds[0] === '' ||
-    finish.settings.tagQuery.tagIds.length !== 0 ||
-    !finish.finishAll ||
-    finish.finishLayerCount.blackboardKey !== null ||
-    finish.finishLayerCount.value !== 1 ||
-    finish.limitSource ||
-    finish.isFinishedEarly ||
-    finish.isAbsorbed ||
-    !isPlainTargetReference(finish.owner, 'Owner') ||
-    !isPlainTargetReference(finish.buffSource, 'Source') ||
-    !isPlainTargetReference(finish.finishSource, 'Source')
-  ) {
-    throw new Error(`${path}: unsupported predefined-listener finish action`);
-  }
-  return { kind: 'interruptHenshinListenerOmitted' };
-}
-
-/**
- * 过场/过场切换标签出现时清理 Buff 与召唤物。固定木桩模拟不产生
- * GlobalState/Performance/Cutscene 标签；完整验证清理目标后省略该不可达外部表现生命周期。
- */
-// 目前只验证过 Arcane 的清理序列；不能仅凭结构相似扩大省略范围。
-function parseArcaneCutsceneCleanupTagListener(
-  action: Record<string, unknown>,
-  path: string,
-  inheritedBlackboard: BlackboardLevelValues,
-): CameraPresentationActionSource {
-  const query = requireRecord(action.customQuery, `${path}.customQuery`);
-  requireExactFields(query, new Set(['queryType', 'tags']), `${path}.customQuery`);
-  const tags = requireArray(query.tags, `${path}.customQuery.tags`).map((item, index) => {
-    const tag = requireRecord(item, `${path}.customQuery.tags[${index}]`);
-    requireExactFields(tag, new Set(['tagId']), `${path}.customQuery.tags[${index}]`);
-    return requireInteger(tag.tagId, `${path}.customQuery.tags[${index}].tagId`);
-  });
-  if (
-    query.queryType !== 'HasAny' ||
-    tags.length !== 2 ||
-    !tags.includes(1105446346) ||
-    !tags.includes(507365453)
-  )
-    throw new Error(`${path}: unsupported custom TagQueryListener query`);
-  const sequence = requireRecord(action.executeAction, `${path}.executeAction`);
-  requireExactFields(
-    sequence,
-    new Set(['actionData', 'onlyExecuteWhenSourceIsMainChar', 'onlyExecuteWhenSourceIsGuard']),
-    `${path}.executeAction`,
-  );
-  if (
-    requireBoolean(
-      sequence.onlyExecuteWhenSourceIsMainChar,
-      `${path}.executeAction.onlyExecuteWhenSourceIsMainChar`,
-    ) ||
-    requireBoolean(
-      sequence.onlyExecuteWhenSourceIsGuard,
-      `${path}.executeAction.onlyExecuteWhenSourceIsGuard`,
-    )
-  )
-    throw new Error(`${path}: guarded cutscene cleanup listener is unsupported`);
-  const children = requireArray(sequence.actionData, `${path}.executeAction.actionData`);
-  if (children.length !== 3) throw new Error(`${path}: expected three cutscene cleanup actions`);
-  const find = parseTargetGroupActionSource(
-    children[0],
-    `${path}.executeAction.actionData[0]`,
-    inheritedBlackboard,
-  );
-  if (
-    find?.producerType !== 'FindTargetAction' ||
-    find.targetGroupKey !== 'tar' ||
-    find.finderType !== 'InFightEnemyFinder' ||
-    find.validatorTypes.length !== 0 ||
-    find.postProcessorTypes.length !== 0
-  )
-    throw new Error(`${path}: unsupported cutscene cleanup target search`);
-  const finish = parseAdvancedBuffFinishActionSource(
-    children[1],
-    `${path}.executeAction.actionData[1]`,
-    inheritedBlackboard,
-  );
-  if (
-    finish.kind !== 'buffFinishByQuery' ||
-    finish.settings.checkType !== 'Id' ||
-    finish.settings.buffIds.length === 0 ||
-    finish.settings.buffIds.some(id => !id.startsWith('buff_chr_0032_lizhiyan_combo_skill_seal')) ||
-    !finish.finishAll ||
-    finish.owner.targetSource !== 'Context' ||
-    finish.owner.targetGroupKey !== 'tar' ||
-    finish.limitSource ||
-    finish.isFinishedEarly ||
-    finish.isAbsorbed
-  )
-    throw new Error(`${path}: unsupported cutscene Buff cleanup`);
-  const owner = parseFinishOwnerActionSource(children[2], `${path}.executeAction.actionData[2]`);
-  if (
-    owner.skipDieDisplay ||
-    owner.owner.targetSource !== 'InstantSearch' ||
-    owner.owner.finderType !== 'OwnerSpawnedEntityFinder' ||
-    owner.owner.finderSpawnedObjectType !== 'AbilityEntity' ||
-    owner.owner.validatorTagQueries.length !== 1 ||
-    owner.owner.validatorTagQueries[0]![0] !== 'HasAny' ||
-    owner.owner.validatorTagQueries[0]![1].length !== 1 ||
-    owner.owner.validatorTagQueries[0]![1][0] !== -1480463572
-  )
-    throw new Error(`${path}: unsupported cutscene spawned-entity cleanup`);
-  return { kind: 'cutsceneCleanupListenerOmitted' };
-}
-
 /** 角色横移/步态/镜头锁定只改变移动表现；字段仍需完整读取。 */
 export function parseSetStrafeModeActionSource(
   value: unknown,
   path: string,
 ): CameraPresentationActionSource {
   const action = requireRecord(value, path);
-  requireExactFields(
+  requireActionRecord(
     action,
-    new Set([
-      '$type',
-      'isEnable',
-      'priorityLevel',
-      'priorityOffset',
-      'serverActionIndex',
+    [
       'strafeTarget',
       'limitGait',
       'minGait',
       'maxGait',
       'lockToCamera',
       ...('yawOffset' in action ? ['yawOffset'] : []),
-    ]),
+    ],
     path,
   );
   parseTargetReferenceSource(action.strafeTarget, `${path}.strafeTarget`);
@@ -732,17 +374,7 @@ export function parseSetStrafeModeActionSource(
 }
 
 /** BombClearAction 清理角色手持炸弹状态；Next 时间轴没有炸弹交互对象。 */
-export function parseBombClearActionSource(
-  value: unknown,
-  path: string,
-): CameraPresentationActionSource {
-  requireExactFields(
-    requireRecord(value, path),
-    new Set(['$type', 'isEnable', 'priorityLevel', 'priorityOffset', 'serverActionIndex']),
-    path,
-  );
-  return { kind: 'bombClear' };
-}
+export const parseBombClearActionSource = defineActionParser('bombClear', {});
 
 /**
  * ChangeSkillType 只修改既有技能实例的分类。Next 的内部 CastSkill 按 ID 直接解析技能定义，
@@ -752,21 +384,7 @@ export function parseSkillTypeMutationSource(
   value: unknown,
   path: string,
 ): CameraPresentationActionSource {
-  const action = requireRecord(value, path);
-  requireExactFields(
-    action,
-    new Set([
-      '$type',
-      'isEnable',
-      'priorityLevel',
-      'priorityOffset',
-      'serverActionIndex',
-      'target',
-      'skillId',
-      'skillType',
-    ]),
-    path,
-  );
+  const action = requireActionRecord(value, ['target', 'skillId', 'skillType'], path);
   const target = parseTargetReferenceSource(action.target, `${path}.target`);
   const skillId = requireRecord(action.skillId, `${path}.skillId`);
   requireExactFields(
@@ -809,20 +427,7 @@ export function parseNotifyCharacterPassiveUiActionSource(
   path: string,
   inheritedBlackboard: BlackboardLevelValues,
 ): CameraPresentationActionSource {
-  const action = requireRecord(value, path);
-  requireExactFields(
-    action,
-    new Set([
-      '$type',
-      'isEnable',
-      'priorityLevel',
-      'priorityOffset',
-      'serverActionIndex',
-      'target',
-      'value',
-    ]),
-    path,
-  );
+  const action = requireActionRecord(value, ['target', 'value'], path);
   const target = parseTargetReferenceSource(action.target, `${path}.target`);
   const scalar = parseScalarSource(action.value, `${path}.value`, inheritedBlackboard);
   return {
@@ -839,12 +444,7 @@ export function parseLiinoUiEventActionSource(
   path: string,
   inheritedBlackboard: BlackboardLevelValues,
 ): CameraPresentationActionSource {
-  const action = requireRecord(value, path);
-  requireExactFields(
-    action,
-    new Set([...ACTION_META_FIELDS, 'liinoEvent', 'speed', 'scale']),
-    path,
-  );
+  const action = requireActionRecord(value, ['liinoEvent', 'speed', 'scale'], path);
   requireNonEmptyString(action.liinoEvent, `${path}.liinoEvent`);
   const speed = parseScalarSource(action.speed, `${path}.speed`, inheritedBlackboard);
   const scale = parseScalarSource(action.scale, `${path}.scale`, inheritedBlackboard);
@@ -865,10 +465,9 @@ export function parseInheritedCameraControlStateActionSource(
   value: unknown,
   path: string,
 ): CameraPresentationActionSource {
-  const action = requireRecord(value, path);
-  requireExactFields(
-    action,
-    new Set([...ACTION_META_FIELDS, 'ccsOwner', 'ccsKey', 'overrideBlendOut', 'blendOutTime']),
+  const action = requireActionRecord(
+    value,
+    ['ccsOwner', 'ccsKey', 'overrideBlendOut', 'blendOutTime'],
     path,
   );
   const owner = parseTargetReferenceSource(action.ccsOwner, `${path}.ccsOwner`);
@@ -886,11 +485,9 @@ export function parseIgniteBuffTextActionSource(
   value: unknown,
   path: string,
 ): CameraPresentationActionSource {
-  const action = requireRecord(value, path);
-  requireExactFields(
-    action,
-    new Set([
-      ...ACTION_META_FIELDS,
+  const action = requireActionRecord(
+    value,
+    [
       'targetSettings',
       'mountPoint',
       'offset',
@@ -898,7 +495,7 @@ export function parseIgniteBuffTextActionSource(
       'textId',
       'showOnSquadIcon',
       'forceMainBody',
-    ]),
+    ],
     path,
   );
   parseTargetReferenceSource(action.targetSettings, `${path}.targetSettings`);
@@ -919,17 +516,9 @@ export function parseImmuneTextActionSource(
   value: unknown,
   path: string,
 ): CameraPresentationActionSource {
-  const action = requireRecord(value, path);
-  requireExactFields(
-    action,
-    new Set([
-      ...ACTION_META_FIELDS,
-      'targetSettings',
-      'mountPoint',
-      'offset',
-      'textId',
-      'forceMainBody',
-    ]),
+  const action = requireActionRecord(
+    value,
+    ['targetSettings', 'mountPoint', 'offset', 'textId', 'forceMainBody'],
     path,
   );
   parseTargetReferenceSource(action.targetSettings, `${path}.targetSettings`);
@@ -943,105 +532,56 @@ export function parseImmuneTextActionSource(
   return { kind: 'immuneText' };
 }
 
-export function parseSetAnimatorParameterActionSource(
-  value: unknown,
-  path: string,
-): CameraPresentationActionSource {
-  const action = requireRecord(value, path);
-  requireExactFields(
-    action,
-    new Set([...ACTION_META_FIELDS, 'paramName', 'paramAction', 'actionOnEnd', 'endAction']),
-    path,
-  );
-  requireString(action.paramName, `${path}.paramName`);
-  parseAnimatorParameterAction(action.paramAction, `${path}.paramAction`);
-  requireBoolean(action.actionOnEnd, `${path}.actionOnEnd`);
-  parseAnimatorParameterAction(action.endAction, `${path}.endAction`);
-  return { kind: 'animatorParameter' };
-}
+export const parseSetAnimatorParameterActionSource = defineActionParser(
+  'animatorParameter',
+  {},
+  {
+    paramName: requireString,
+    paramAction: parseAnimatorParameterAction,
+    actionOnEnd: requireBoolean,
+    endAction: parseAnimatorParameterAction,
+  },
+);
 
-export function parseShowHideActorActionSource(
-  value: unknown,
-  path: string,
-): CameraPresentationActionSource {
-  const action = requireRecord(value, path);
-  requireExactFields(
-    action,
-    new Set([
-      ...ACTION_META_FIELDS,
-      'targetSettings',
-      'showHideType',
-      'modelPartEnum',
-      'isShow',
-      'affectInit',
-      'revertOnRelease',
-    ]),
-    path,
-  );
-  parseTargetReferenceSource(action.targetSettings, `${path}.targetSettings`);
-  requireString(action.showHideType, `${path}.showHideType`);
-  requireString(action.modelPartEnum, `${path}.modelPartEnum`);
-  requireBoolean(action.isShow, `${path}.isShow`);
-  requireBoolean(action.affectInit, `${path}.affectInit`);
-  requireBoolean(action.revertOnRelease, `${path}.revertOnRelease`);
-  return { kind: 'actorVisibility' };
-}
+export const parseShowHideActorActionSource = defineActionParser(
+  'actorVisibility',
+  {},
+  {
+    targetSettings: parseTargetReferenceSource,
+    showHideType: requireString,
+    modelPartEnum: requireString,
+    isShow: requireBoolean,
+    affectInit: requireBoolean,
+    revertOnRelease: requireBoolean,
+  },
+);
 
-export function parseModifyWeaponMountPointActionSource(
-  value: unknown,
-  path: string,
-): CameraPresentationActionSource {
-  const action = requireRecord(value, path);
-  requireExactFields(
-    action,
-    new Set([
-      ...ACTION_META_FIELDS,
-      'weaponIndex',
-      'overrideIdleMountPoint',
-      'idleMountPoint',
-      'overrideFightMountPoint',
-      'fightMountPoint',
-    ]),
-    path,
-  );
-  requireInteger(action.weaponIndex, `${path}.weaponIndex`);
-  requireBoolean(action.overrideIdleMountPoint, `${path}.overrideIdleMountPoint`);
-  requireString(action.idleMountPoint, `${path}.idleMountPoint`);
-  requireBoolean(action.overrideFightMountPoint, `${path}.overrideFightMountPoint`);
-  requireString(action.fightMountPoint, `${path}.fightMountPoint`);
-  return { kind: 'weaponMountPoint' };
-}
+export const parseModifyWeaponMountPointActionSource = defineActionParser(
+  'weaponMountPoint',
+  {},
+  {
+    weaponIndex: requireInteger,
+    overrideIdleMountPoint: requireBoolean,
+    idleMountPoint: requireString,
+    overrideFightMountPoint: requireBoolean,
+    fightMountPoint: requireString,
+  },
+);
 
-export function parseWeaponAnimationActionSource(
-  value: unknown,
-  path: string,
-): CameraPresentationActionSource {
-  const action = requireRecord(value, path);
-  requireExactFields(
-    action,
-    new Set([
-      ...ACTION_META_FIELDS,
-      'weaponId',
-      'paramAction',
-      'actionOnEnd',
-      'endAction',
-      'actionOnInterrupt',
-      'interruptionAction',
-      'overrideInterruptionTime',
-      'interruptionBefore',
-    ]),
-    path,
-  );
-  requireInteger(action.weaponId, `${path}.weaponId`);
-  parseAnimatorParameterAction(action.paramAction, `${path}.paramAction`);
-  requireBoolean(action.actionOnEnd, `${path}.actionOnEnd`);
-  parseAnimatorParameterAction(action.endAction, `${path}.endAction`);
-  requireBoolean(action.actionOnInterrupt, `${path}.actionOnInterrupt`);
-  parseAnimatorParameterAction(action.interruptionAction, `${path}.interruptionAction`);
-  requireBoolean(action.overrideInterruptionTime, `${path}.overrideInterruptionTime`);
-  requireNumber(action.interruptionBefore, `${path}.interruptionBefore`);
-  return { kind: 'weaponAnimation' };
-}
+export const parseWeaponAnimationActionSource = defineActionParser(
+  'weaponAnimation',
+  {},
+  {
+    weaponId: requireInteger,
+    paramAction: parseAnimatorParameterAction,
+    actionOnEnd: requireBoolean,
+    endAction: parseAnimatorParameterAction,
+    actionOnInterrupt: requireBoolean,
+    interruptionAction: parseAnimatorParameterAction,
+    overrideInterruptionTime: requireBoolean,
+    interruptionBefore: requireNumber,
+  },
+);
 
 function parseAnimatorParameterAction(value: unknown, path: string): void {
   const action = requireRecord(value, path);
@@ -1058,20 +598,12 @@ function parseAnimatorParameterAction(value: unknown, path: string): void {
 }
 
 export function parseHideUiActionSource(value: unknown, path: string): HideUiActionSource {
-  const action = requireRecord(value, path);
-  requireExactFields(action, new Set([...ACTION_META_FIELDS, 'onlyBlockInput']), path);
+  const action = requireActionRecord(value, ['onlyBlockInput'], path);
   const onlyBlockInput = requireBoolean(action.onlyBlockInput, `${path}.onlyBlockInput`);
   return { kind: 'hideUi', onlyBlockInput };
 }
 
-export function parseUltimateShowActionSource(
-  value: unknown,
-  path: string,
-): CameraPresentationActionSource {
-  const action = requireRecord(value, path);
-  requireExactFields(action, new Set(ACTION_META_FIELDS), path);
-  return { kind: 'ultimateShow' };
-}
+export const parseUltimateShowActionSource = defineActionParser('ultimateShow', {});
 
 /**
  * 1.4.4 IgnoreModelIntervalCheck.ExecuteInternal (RVA 0x06CFFC80) calls
@@ -1080,24 +612,19 @@ export function parseUltimateShowActionSource(
  * common metadata and only changes the model loader's per-frame work budget;
  * a headless combat projection may therefore omit it after strict validation.
  */
-export function parseIgnoreModelIntervalCheckActionSource(
-  value: unknown,
-  path: string,
-): CameraPresentationActionSource {
-  const action = requireRecord(value, path);
-  requireExactFields(action, new Set(ACTION_META_FIELDS), path);
-  return { kind: 'modelIntervalCheck' };
-}
+export const parseIgnoreModelIntervalCheckActionSource = defineActionParser(
+  'modelIntervalCheck',
+  {},
+);
 
 export function parseAnimatedCameraActionSource(
   value: unknown,
   path: string,
 ): CameraPresentationActionSource {
   const action = requireRecord(value, path);
-  requireExactFields(
+  requireActionRecord(
     action,
-    new Set([
-      ...ACTION_META_FIELDS,
+    [
       'cameraAnimKey',
       'duration',
       'horizontalInheritType',
@@ -1121,7 +648,7 @@ export function parseAnimatedCameraActionSource(
       ...('useControllerLifetimeImpulse' in action
         ? ['useControllerLifetimeImpulse', 'controllerLifetimeImpulseDefinition']
         : []),
-    ]),
+    ],
     path,
   );
   requireString(action.cameraAnimKey, `${path}.cameraAnimKey`);
@@ -1167,18 +694,9 @@ export function parseWeaponVisibilityActionSource(
   value: unknown,
   path: string,
 ): CameraPresentationActionSource {
-  const action = requireRecord(value, path);
-  requireExactFields(
-    action,
-    new Set([
-      ...ACTION_META_FIELDS,
-      'includeAllWeapons',
-      'weaponIndex',
-      'visible',
-      'showVFX',
-      'overrideVFX',
-      'vfxOverrideConfig',
-    ]),
+  const action = requireActionRecord(
+    value,
+    ['includeAllWeapons', 'weaponIndex', 'visible', 'showVFX', 'overrideVFX', 'vfxOverrideConfig'],
     path,
   );
   requireBoolean(action.includeAllWeapons, `${path}.includeAllWeapons`);
@@ -1219,10 +737,9 @@ export function parseVoiceTriggerActionSource(
   path: string,
 ): CameraPresentationActionSource {
   const action = requireRecord(value, path);
-  requireExactFields(
+  requireActionRecord(
     action,
-    new Set([
-      ...ACTION_META_FIELDS,
+    [
       '_triggerKey',
       '_speakerType',
       '_canInterruptTimeMs',
@@ -1230,7 +747,7 @@ export function parseVoiceTriggerActionSource(
       ...('_seekFadeInMs' in action ? ['_seekFadeInMs'] : []),
       ...('_responseQuestIdKey' in action ? ['_responseQuestIdKey'] : []),
       'targetSettings',
-    ]),
+    ],
     path,
   );
   requireString(action._triggerKey, `${path}._triggerKey`);
@@ -1261,15 +778,9 @@ export function parseVoicePlaybackActionSource(
   path: string,
   resume: boolean,
 ): VoicePresentationActionSource {
-  const action = requireRecord(value, path);
-  requireExactFields(
-    action,
-    new Set([
-      ...ACTION_META_FIELDS,
-      '_responseQuestIdKey',
-      '_fadeTimeMs',
-      ...(resume ? ['_seekOnResume', '_seekTimeMs'] : []),
-    ]),
+  const action = requireActionRecord(
+    value,
+    ['_responseQuestIdKey', '_fadeTimeMs', ...(resume ? ['_seekOnResume', '_seekTimeMs'] : [])],
     path,
   );
   const inputKey = readOptionalReferenceKey(
@@ -1284,38 +795,20 @@ export function parseVoicePlaybackActionSource(
   return { kind: resume ? 'voiceResume' : 'voicePause', inputKey };
 }
 
-export function parseVoiceInterruptActionSource(
-  value: unknown,
-  path: string,
-): CameraPresentationActionSource {
-  const action = requireRecord(value, path);
-  requireExactFields(
-    action,
-    new Set([...ACTION_META_FIELDS, '_interruptImmediately', '_canInterruptTimeMs']),
-    path,
-  );
-  requireBoolean(action._interruptImmediately, `${path}._interruptImmediately`);
-  requireInteger(action._canInterruptTimeMs, `${path}._canInterruptTimeMs`);
-  return { kind: 'voiceInterrupt' };
-}
+export const parseVoiceInterruptActionSource = defineActionParser(
+  'voiceInterrupt',
+  {},
+  { _interruptImmediately: requireBoolean, _canInterruptTimeMs: requireInteger },
+);
 
 export function parseCameraRotateActionSource(
   value: unknown,
   path: string,
   inheritedBlackboard: BlackboardLevelValues,
 ): CameraPresentationActionSource {
-  const action = requireRecord(value, path);
-  requireExactFields(
-    action,
-    new Set([
-      ...ACTION_META_FIELDS,
-      'ccsPriority',
-      'totalAngle',
-      'duration',
-      'blendStyle',
-      'customCurve',
-      'inputConflictStrategy',
-    ]),
+  const action = requireActionRecord(
+    value,
+    ['ccsPriority', 'totalAngle', 'duration', 'blendStyle', 'customCurve', 'inputConflictStrategy'],
     path,
   );
   requireNumber(action.ccsPriority, `${path}.ccsPriority`);
@@ -1347,24 +840,14 @@ export interface PlayAnimationActionSource {
   readonly onEnd?: NativeSequenceSource<KnownNativeActionLeafSource>;
 }
 
-const ACTION_META_FIELDS = [
-  '$type',
-  'isEnable',
-  'priorityLevel',
-  'priorityOffset',
-  'serverActionIndex',
-];
-
 export function parseOverrideCameraFollowActionSource(
   value: unknown,
   path: string,
   inheritedBlackboard: BlackboardLevelValues,
 ): CameraPresentationActionSource {
-  const action = requireRecord(value, path);
-  requireExactFields(
-    action,
-    new Set([
-      ...ACTION_META_FIELDS,
+  const action = requireActionRecord(
+    value,
+    [
       'targetSettings',
       'targetSettings2',
       'targetAlpha',
@@ -1373,7 +856,7 @@ export function parseOverrideCameraFollowActionSource(
       'blendOutStyle',
       'blendOutTime',
       'ccsPriority',
-    ]),
+    ],
     path,
   );
   parseTargetReferenceSource(action.targetSettings, `${path}.targetSettings`);
@@ -1399,15 +882,14 @@ export function parseTemporaryUnlockActionSource(
   path: string,
 ): CameraPresentationActionSource {
   const action = requireRecord(value, path);
-  requireExactFields(
+  requireActionRecord(
     action,
-    new Set([
-      ...ACTION_META_FIELDS,
+    [
       'compareTarget',
       'targetSettings',
       'disableLockAimPriority',
       ...('blockManualLock' in action ? ['blockManualLock'] : []),
-    ]),
+    ],
     path,
   );
   requireBoolean(action.compareTarget, `${path}.compareTarget`);
@@ -1425,11 +907,9 @@ export function parseLockCameraAimActionSource(
   path: string,
   inheritedBlackboard: BlackboardLevelValues,
 ): CameraPresentationActionSource {
-  const action = requireRecord(value, path);
-  requireExactFields(
-    action,
-    new Set([
-      ...ACTION_META_FIELDS,
+  const action = requireActionRecord(
+    value,
+    [
       'ccsPriority',
       'overrideLowerParamsToDefault',
       'angleThreshold',
@@ -1480,7 +960,7 @@ export function parseLockCameraAimActionSource(
       'lookAt2Offset',
       'lookAt2OffsetWhenNoOverride',
       'targetAlpha',
-    ]),
+    ],
     path,
   );
   for (const key of [
@@ -1578,11 +1058,9 @@ export function parsePlayAnimationActionSource(
   inheritedBlackboard: BlackboardLevelValues,
   parseLeaf: NativeLeafParser<KnownNativeActionLeafSource>,
 ): PlayAnimationActionSource {
-  const action = requireRecord(value, path);
-  requireExactFields(
-    action,
-    new Set([
-      ...ACTION_META_FIELDS,
+  const action = requireActionRecord(
+    value,
+    [
       'animName',
       'blendDuration',
       'blendOut',
@@ -1595,7 +1073,7 @@ export function parsePlayAnimationActionSource(
       'blendOutNextStateHash',
       'onEndAction',
       'executeOnNormalEndOnly',
-    ]),
+    ],
     path,
   );
   const onEnd = parseNativeSequenceSource(
@@ -1624,11 +1102,9 @@ export function parsePlayAnimationWithStepActionSource(
   path: string,
   inheritedBlackboard: BlackboardLevelValues,
 ): PlayAnimationActionSource {
-  const action = requireRecord(value, path);
-  requireExactFields(
-    action,
-    new Set([
-      ...ACTION_META_FIELDS,
+  const action = requireActionRecord(
+    value,
+    [
       'animName',
       'blendDuration',
       'blendOut',
@@ -1655,7 +1131,7 @@ export function parsePlayAnimationWithStepActionSource(
       'hideWeapon',
       'hideWeaponFrame',
       'battlePoseWhenStep',
-    ]),
+    ],
     path,
   );
   const onEnd = requireRecord(action.onEndAction, `${path}.onEndAction`);
@@ -1729,7 +1205,6 @@ export function parseCameraPresentationActionSource(
   const fields =
     kind === 'cameraImpulse'
       ? [
-          ...ACTION_META_FIELDS,
           'realCameraShake2D',
           ...(Object.hasOwn(action, 'onlyWhenActionSourceIsMainChar')
             ? ['onlyWhenActionSourceIsMainChar']
@@ -1744,7 +1219,6 @@ export function parseCameraPresentationActionSource(
         ]
       : kind === 'cameraControlState'
         ? [
-            ...ACTION_META_FIELDS,
             'configKey',
             'customPriority',
             'ccsPriority',
@@ -1766,7 +1240,6 @@ export function parseCameraPresentationActionSource(
             'keepAdditiveParamOnLeave',
           ]
         : [
-            ...ACTION_META_FIELDS,
             'debugName',
             'customPriority',
             'ccsPriority',
@@ -1814,7 +1287,7 @@ export function parseCameraPresentationActionSource(
             'useAdditiveFOV',
             'additiveFOV',
           ];
-  requireExactFields(action, new Set(fields), path);
+  requireActionRecord(action, fields, path);
   if (kind === 'cameraImpulse')
     parseTargetReferenceSource(action.targetSettings, `${path}.targetSettings`);
   return { kind };
@@ -1827,14 +1300,9 @@ export function parseEffectActionSource(
   encoding: 'polymorphic' | 'typedSlot' = 'polymorphic',
 ): EffectActionSource {
   const action = requireRecord(value, path);
-  requireExactFields(
+  requireActionRecord(
     action,
-    new Set([
-      ...(encoding === 'polymorphic' ? ['$type'] : []),
-      'isEnable',
-      'priorityLevel',
-      'priorityOffset',
-      'serverActionIndex',
+    [
       'targetSettings',
       'effectSource',
       'useGuardLodSourceOverride',
@@ -1852,8 +1320,9 @@ export function parseEffectActionSource(
       ...('alignSpawnPhaseToTimeline' in action ? ['alignSpawnPhaseToTimeline'] : []),
       ...('spawnPhaseAlignFrame' in action ? ['spawnPhaseAlignFrame'] : []),
       ...('stopPostProcessWhenHidden' in action ? ['stopPostProcessWhenHidden'] : []),
-    ]),
+    ],
     path,
+    encoding,
   );
   const config = requireRecord(action.effectActionCfg, `${path}.effectActionCfg`);
   if ('stopPostProcessWhenHidden' in action)
@@ -1914,104 +1383,32 @@ export function parseEffectActionSource(
  * 1.4.4 的 PlaySoundAction.ExecuteInternal 只解析目标并进入音频播放路径。
  * 来源层仍完整校验已知字段；投影层可据此将它保留为有证据的表现 no-op。
  */
-export function parsePlaySoundActionSource(value: unknown, path: string): PlaySoundActionSource {
-  const action = requireRecord(value, path);
-  requireExactFields(
-    action,
-    new Set([
-      '$type',
-      'isEnable',
-      'priorityLevel',
-      'priorityOffset',
-      'serverActionIndex',
-      '_soundEvent',
-      '_stopOnEnd',
-      '_stopFadeDurationMs',
-      '_canInterruptTimeMs',
-      '_intrptFadeDurationMs',
-      '_jumpToWhenPlayMs',
-      '_useTempEmitter',
-      'targetSettings',
-      'mountPoint',
-      'followMountPoint',
-      'useWeaponMountPoint',
-      'weaponIndex',
-      'weaponMountPoint',
-      'useTimeDilationPauseAndSeek',
-      'timeDilationPauseThreshold',
-      'timeDilationSeekThreshold',
-      'timeDilationFadeOutDurationMs',
-      'timeDilationFadeInDurationMs',
-    ]),
-    path,
-  );
-  return {
-    kind: 'playSound',
-    soundEvent: requireString(action._soundEvent, `${path}._soundEvent`),
-    stopOnEnd: requireBoolean(action._stopOnEnd, `${path}._stopOnEnd`),
-    stopFadeDurationMilliseconds: requireInteger(
-      action._stopFadeDurationMs,
-      `${path}._stopFadeDurationMs`,
-    ),
-    canInterruptTimeMilliseconds: requireInteger(
-      action._canInterruptTimeMs,
-      `${path}._canInterruptTimeMs`,
-    ),
-    interruptFadeDurationMilliseconds: requireInteger(
-      action._intrptFadeDurationMs,
-      `${path}._intrptFadeDurationMs`,
-    ),
-    jumpToWhenPlayMilliseconds: requireInteger(
-      action._jumpToWhenPlayMs,
-      `${path}._jumpToWhenPlayMs`,
-    ),
-    useTemporaryEmitter: requireBoolean(action._useTempEmitter, `${path}._useTempEmitter`),
-    target: parseTargetReferenceSource(action.targetSettings, `${path}.targetSettings`),
-    mountPoint: requireNamedOrInteger(action.mountPoint, `${path}.mountPoint`),
-    followMountPoint: requireBoolean(action.followMountPoint, `${path}.followMountPoint`),
-    useWeaponMountPoint: requireBoolean(action.useWeaponMountPoint, `${path}.useWeaponMountPoint`),
-    weaponIndex: requireInteger(action.weaponIndex, `${path}.weaponIndex`),
-    weaponMountPoint: requireNamedOrInteger(action.weaponMountPoint, `${path}.weaponMountPoint`),
-    useTimeDilationPauseAndSeek: requireBoolean(
-      action.useTimeDilationPauseAndSeek,
-      `${path}.useTimeDilationPauseAndSeek`,
-    ),
-    timeDilationPauseThreshold: requireNumber(
-      action.timeDilationPauseThreshold,
-      `${path}.timeDilationPauseThreshold`,
-    ),
-    timeDilationSeekThreshold: requireNumber(
-      action.timeDilationSeekThreshold,
-      `${path}.timeDilationSeekThreshold`,
-    ),
-    timeDilationFadeOutDurationMilliseconds: requireInteger(
-      action.timeDilationFadeOutDurationMs,
-      `${path}.timeDilationFadeOutDurationMs`,
-    ),
-    timeDilationFadeInDurationMilliseconds: requireInteger(
-      action.timeDilationFadeInDurationMs,
-      `${path}.timeDilationFadeInDurationMs`,
-    ),
-  };
-}
+export const parsePlaySoundActionSource = defineActionParser('playSound', {
+  soundEvent: ['_soundEvent', requireString],
+  stopOnEnd: ['_stopOnEnd', requireBoolean],
+  stopFadeDurationMilliseconds: ['_stopFadeDurationMs', requireInteger],
+  canInterruptTimeMilliseconds: ['_canInterruptTimeMs', requireInteger],
+  interruptFadeDurationMilliseconds: ['_intrptFadeDurationMs', requireInteger],
+  jumpToWhenPlayMilliseconds: ['_jumpToWhenPlayMs', requireInteger],
+  useTemporaryEmitter: ['_useTempEmitter', requireBoolean],
+  target: ['targetSettings', parseTargetReferenceSource],
+  mountPoint: requireNamedOrInteger,
+  followMountPoint: requireBoolean,
+  useWeaponMountPoint: requireBoolean,
+  weaponIndex: requireInteger,
+  weaponMountPoint: requireNamedOrInteger,
+  useTimeDilationPauseAndSeek: requireBoolean,
+  timeDilationPauseThreshold: requireNumber,
+  timeDilationSeekThreshold: requireNumber,
+  timeDilationFadeOutDurationMilliseconds: ['timeDilationFadeOutDurationMs', requireInteger],
+  timeDilationFadeInDurationMilliseconds: ['timeDilationFadeInDurationMs', requireInteger],
+});
 
 /** 1.4.4 原生 fallback 直接返回 true，不读取 bbKey；仍完整保存载荷。 */
 export function parseDebugPrintActionSource(value: unknown, path: string): DebugPrintActionSource {
-  const action = requireRecord(value, path);
-  requireExactFields(
-    action,
-    new Set([
-      '$type',
-      'isEnable',
-      'priorityLevel',
-      'priorityOffset',
-      'serverActionIndex',
-      'logType',
-      'target',
-      'color',
-      'bbKey',
-      'identifier',
-    ]),
+  const action = requireActionRecord(
+    value,
+    ['logType', 'target', 'color', 'bbKey', 'identifier'],
     path,
   );
   const color = requireRecord(action.color, `${path}.color`);

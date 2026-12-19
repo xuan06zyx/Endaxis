@@ -1,12 +1,16 @@
 <script setup lang="ts">
+import type { TimelineViewport } from '../useTimelineViewport';
+import { useTimelineEditorAccess } from '@/ui/timeline/timelineEditorAccess';
 import { formatTimelineFrame } from '../timeFormatting';
 
+const { scenarioReadOnly } = useTimelineEditorAccess();
+
 defineProps<{
-  kind: 'simulationStart' | 'simulationEnd' | 'cycleBoundary' | 'confirmation';
+  kind: 'simulationStart' | 'simulationEnd' | 'cycleBoundary';
   label: string;
   frame: number;
   leftPx: number;
-  viewportEndPx: number;
+  viewport: TimelineViewport;
   selected?: boolean;
 }>();
 </script>
@@ -14,11 +18,11 @@ defineProps<{
 <template>
   <div
     class="timeline-marker boundary-line"
-    :class="{ selected }"
+    :class="{ selected, 'is-read-only': scenarioReadOnly }"
     :data-boundary-kind="kind"
     :style="{
       left: `min(${leftPx}px, 100% - 1px)`,
-      '--boundary-space': Math.max(0, viewportEndPx - leftPx) + 'px',
+      '--boundary-space': Math.max(0, viewport.endPx - leftPx) + 'px',
     }"
   >
     <div class="boundary-label">
@@ -58,8 +62,8 @@ defineProps<{
 .boundary-line[data-boundary-kind='cycleBoundary'] {
   --boundary-color: #d3adff;
 }
-.boundary-line[data-boundary-kind='confirmation'] {
-  --boundary-color: var(--ea-gold);
+.boundary-line.is-read-only {
+  cursor: default;
 }
 .boundary-line::after {
   content: '';
@@ -109,5 +113,31 @@ defineProps<{
 .boundary-label > b {
   color: var(--line-color);
   text-shadow: 0 0 2px color-mix(in srgb, var(--line-color) 50%, transparent);
+}
+
+html[data-theme='light'] .boundary-line {
+  --badge-text: var(--ea-on-accent);
+  background: var(--line-color);
+  box-shadow: none;
+}
+html[data-theme='light'] .boundary-line[data-boundary-kind='simulationStart'] {
+  --boundary-color: var(--ea-success);
+}
+html[data-theme='light'] .boundary-line[data-boundary-kind='simulationEnd'] {
+  --boundary-color: var(--ea-danger);
+}
+html[data-theme='light'] .boundary-line[data-boundary-kind='cycleBoundary'] {
+  --boundary-color: var(--ea-purple);
+}
+html[data-theme='light'] .boundary-line.selected,
+html[data-theme='light'] .boundary-line:focus-visible {
+  --line-color: var(--ea-selection);
+  box-shadow: var(--ea-focus-ring);
+}
+html[data-theme='light'] .boundary-label > span {
+  box-shadow: none;
+}
+html[data-theme='light'] .boundary-label > b {
+  text-shadow: none;
 }
 </style>

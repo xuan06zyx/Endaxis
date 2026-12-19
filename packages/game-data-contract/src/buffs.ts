@@ -107,8 +107,10 @@ export type SkillBuffPresentation = CombatBuffPresentation;
 export interface SkillBuffLifecycleSequences {
   /** Buff 第一次启用时执行一次，早于修正注册。 */
   start?: readonly ActionGraphReference[];
-  /** Buff 每次由停用转为启用后执行，晚于修正注册。 */
+  /** 每次启用时，在修正注册后立即执行一次。 */
   enable?: readonly ActionGraphReference[];
+  /** enable 执行完毕后启动，启用期间持续推进，停用或结束时撤销。 */
+  duringEnable?: readonly ActionGraphReference[];
   /** Buff 暂停生效、准备注销修正前执行。 */
   disable?: readonly ActionGraphReference[];
   /** 同组 Buff 即将增加强化层数前执行。 */
@@ -634,10 +636,10 @@ export interface CombatBuffDefinitionsDocument {
 }
 
 /**
- * 一种 Buff 的公共配置，说明它如何显示、叠加、计时、触发，以及生效期间提供哪些战斗效果。
- * Buff ID 由使用这个类型的外层对象提供；施加目标、来源和本次传入的黑板值由施加动作提供。
+ * Buff 的显示、叠加、计时和触发规则。目录和战斗运行时共用这些字段。
+ * ID 由目录或施加动作指定，来源、目标和黑板覆盖值属于单次施加。
  */
-export type BuffDefinitionProperties<Condition = ActionGraphReference> = {
+export interface BuffBaseProperties {
   /** 允许驱散所需的最低等级；省略表示不可驱散。 */
   readonly dispelLevel?: number;
   /** 启用时记录创建该 Buff 的技能施放编号，供 SkillAffix 条件匹配同一次施放。 */
@@ -674,6 +676,10 @@ export type BuffDefinitionProperties<Condition = ActionGraphReference> = {
   readonly maxTriggerCount?: BuffTriggerCount;
   /** 每个 Buff 实例的初始黑板值；施加动作可以覆盖这些值，其他字段也可从中取数。 */
   readonly blackboard?: Readonly<Record<string, ActionBlackboardValue>>;
+}
+
+/** Buff 生效时提供的修正、护盾和特殊战斗效果。 */
+export type BuffDefinitionProperties<Condition = ActionGraphReference> = BuffBaseProperties & {
   /** Buff 启用期间注册到目标或来源身上的属性修正。 */
   readonly attributeModifiers?: readonly CombatBuffDefinitionAttributeModifier[];
   /** Buff 启用期间参与伤害计算的条件和数值处理器。 */

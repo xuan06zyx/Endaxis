@@ -1,3 +1,4 @@
+import { testCombatOperations } from '../../../test/combatOperations';
 import { singleTargetList } from '../../game-data/logicalAbilityEntity';
 import type { ResolvedCombatOperationStep } from '../../compiler/combatProgram';
 import type { RuntimeTargetRef } from '../../game-data/logicalAbilityEntity';
@@ -31,9 +32,7 @@ describe('CombatVitalsConditionExecutor', () => {
         query.kind === 'fixed' && query.target === 'enemy'
           ? [{ kind: 'enemy', enemyId: 'enemy' }]
           : (resolveDirectActionTargets(query, context) ?? []),
-      resolveTarget: () => vitals,
       resolveVitals: () => vitals,
-      delegate: { execute: vi.fn(() => false), evaluate: vi.fn(() => false) },
     });
     const context = { blackboard: new ActionBlackboard({ threshold: 0.5 }) };
 
@@ -74,15 +73,13 @@ describe('CombatVitalsConditionExecutor', () => {
       poiseBrokenEndTime: 0,
       poiseImmune: false,
     });
-    const resolveTarget = vi.fn(() => vitals);
+    const resolveVitals = vi.fn(() => vitals);
     const executor = new CombatVitalsConditionExecutor({
       queryTargets: (query, context) =>
         query.kind === 'fixed' && query.target === 'enemy'
           ? [{ kind: 'enemy', enemyId: 'enemy' }]
           : (resolveDirectActionTargets(query, context) ?? []),
-      resolveTarget,
-      resolveVitals: resolveTarget,
-      delegate: { execute: vi.fn(() => false), evaluate: vi.fn(() => false) },
+      resolveVitals,
     });
 
     expect(
@@ -97,7 +94,7 @@ describe('CombatVitalsConditionExecutor', () => {
         { blackboard: new ActionBlackboard(), actionSourceId: 'operator:source' },
       ),
     ).toBe(true);
-    expect(resolveTarget).toHaveBeenCalledWith(
+    expect(resolveVitals).toHaveBeenCalledWith(
       { kind: 'operator', operatorId: 'operator:source' },
       'currentHealth',
     );
@@ -120,9 +117,7 @@ describe('CombatVitalsConditionExecutor', () => {
         query.kind === 'fixed' && query.target === 'enemy'
           ? [{ kind: 'enemy', enemyId: 'enemy' }]
           : (resolveDirectActionTargets(query, context) ?? []),
-      resolveTarget: vi.fn(),
       resolveVitals: resolveContextTarget,
-      delegate: { execute: vi.fn(() => false), evaluate: vi.fn(() => false) },
     });
     const targetContext = new RuntimeTargetContext();
     targetContext.set('CureTarget', [
@@ -180,15 +175,13 @@ describe('CombatVitalsConditionExecutor', () => {
       poiseBrokenEndTime: 0,
       poiseImmune: false,
     });
-    const resolveTarget = vi.fn(() => enemyVitals);
+    const resolveVitals = vi.fn(() => enemyVitals);
     const executor = new CombatVitalsConditionExecutor({
       queryTargets: (query, context) =>
         query.kind === 'fixed' && query.target === 'enemy'
           ? [{ kind: 'enemy', enemyId: 'enemy' }]
           : (resolveDirectActionTargets(query, context) ?? []),
-      resolveTarget,
-      resolveVitals: resolveTarget,
-      delegate: { execute: vi.fn(() => false), evaluate: vi.fn(() => false) },
+      resolveVitals,
     });
     const targetContext = new RuntimeTargetContext();
     targetContext.setSingle('smart_target', { kind: 'enemy', enemyId: 'enemy' });
@@ -205,7 +198,7 @@ describe('CombatVitalsConditionExecutor', () => {
         { blackboard: new ActionBlackboard(), targetContext },
       ),
     ).toBe(false);
-    expect(resolveTarget).toHaveBeenCalledWith(
+    expect(resolveVitals).toHaveBeenCalledWith(
       { kind: 'enemy', enemyId: 'enemy' },
       'currentHealth',
     );
@@ -249,9 +242,7 @@ describe('CombatVitalsConditionExecutor', () => {
         query.kind === 'fixed' && query.target === 'enemy'
           ? [{ kind: 'enemy', enemyId: 'enemy' }]
           : (resolveDirectActionTargets(query, context) ?? []),
-      resolveTarget: vi.fn(),
       resolveVitals: resolveContextTarget,
-      delegate: { execute: vi.fn(() => false), evaluate: vi.fn(() => false) },
     });
 
     expect(
@@ -302,9 +293,7 @@ describe('CombatVitalsConditionExecutor', () => {
         query.kind === 'fixed' && query.target === 'enemy'
           ? [{ kind: 'enemy', enemyId: 'enemy' }]
           : (resolveDirectActionTargets(query, context) ?? []),
-      resolveTarget: () => current,
       resolveVitals: target => (target.kind === 'enemy' ? current : withoutPoise),
-      delegate: { execute: vi.fn(() => false), evaluate: vi.fn(() => false) },
     });
     const condition = {
       kind: 'poiseCompare' as const,
@@ -361,6 +350,29 @@ describe('CombatVitalsConditionExecutor', () => {
     ).toBe(true);
   });
 
+  it('已失衡条件跟随目标查询的当前结果，空场景不沿用上次命中的敌人', () => {
+    const { vitals } = zeroHealthFixture();
+    const context = { blackboard: new ActionBlackboard() };
+    const first = { kind: 'enemy', enemyId: 'enemy:1' } as const;
+    const second = { kind: 'enemy', enemyId: 'enemy:2' } as const;
+    const targets: RuntimeTargetRef[] = [first, second];
+    const read = vi.fn(() => vitals);
+    const executor = new CombatVitalsConditionExecutor({
+      queryTargets: query => (query.kind === 'fixed' && query.target === 'enemy' ? targets : []),
+      resolveVitals: read,
+    });
+    const condition = { kind: 'targetStaggered', target: 'enemy' } as const;
+    executor.evaluate(condition, context);
+    targets.shift();
+    executor.evaluate(condition, context);
+    targets.shift();
+    expect(executor.evaluate(condition, context)).toBe(false);
+    expect(read.mock.calls).toEqual([
+      [first, 'currentPoise'],
+      [second, 'currentPoise'],
+    ]);
+  });
+
   it('reads the staggered window from the shared enemy vitals ledger', () => {
     const vitals = new CombatVitals({
       health: 1000,
@@ -377,9 +389,7 @@ describe('CombatVitalsConditionExecutor', () => {
         query.kind === 'fixed' && query.target === 'enemy'
           ? [{ kind: 'enemy', enemyId: 'enemy' }]
           : (resolveDirectActionTargets(query, context) ?? []),
-      resolveTarget: () => vitals,
       resolveVitals: () => vitals,
-      delegate: { execute: vi.fn(() => false), evaluate: vi.fn(() => false) },
     });
     const condition = { kind: 'targetStaggered' as const, target: 'enemy' as const };
     const context = { blackboard: new ActionBlackboard() };
@@ -409,14 +419,7 @@ function zeroHealthFixture(health = 0) {
       query.kind === 'fixed' && query.target === 'enemy'
         ? [{ kind: 'enemy', enemyId: 'enemy' }]
         : (resolveDirectActionTargets(query, context) ?? []),
-    resolveTarget: () => vitals,
     resolveVitals,
-    delegate: {
-      execute,
-      evaluate: () => {
-        throw new Error('unexpected condition');
-      },
-    },
   });
   const targetContext = new RuntimeTargetContext();
   targetContext.setSingle('smart_target', { kind: 'enemy', enemyId: 'enemy' });
@@ -426,7 +429,21 @@ function zeroHealthFixture(health = 0) {
     actionInputTargets: singleTargetList({ kind: 'enemy', enemyId: 'enemy' } as RuntimeTargetRef),
     requestTimelineJump: vi.fn(),
   };
-  return { vitals, executor, execute, resolveVitals, context };
+  return {
+    vitals,
+    executor: testCombatOperations(
+      { vitals: executor, blackboard: new ActionBlackboardOperationExecutor() },
+      {
+        execute,
+        evaluate: () => {
+          throw new Error('unexpected condition');
+        },
+      },
+    ),
+    execute,
+    resolveVitals,
+    context,
+  };
 }
 
 it.each(['current', 'ratio'] as const)(
@@ -486,13 +503,10 @@ it('evaluates the generated Last Rite energy branch for zero-health targets', ()
     const f = zeroHealthFixture();
     f.context.actionInputTargets = [target];
     f.context.targetContext.setSingle('smart_target', target);
-    const runtime = new CombatActionSequenceRuntime(
-      new ActionBlackboardOperationExecutor(f.executor),
-      f.context,
-    );
+    const runtime = new CombatActionSequenceRuntime(f.executor, f.context);
     runtime
       .createSequence(compilation.compileEntry({ $sequence: 'ifElse_5' }, 'energy'))
-      .executeInstant({});
+      .executeInstant();
     expect(f.execute.mock.calls.length).toBe(target.kind === 'enemy' ? 0 : 1);
     expect(f.context.blackboard.getNumber('recover_usp')).toBe(target.kind === 'enemy' ? 0 : 1);
     expect(f.vitals.health).toBe(0);
@@ -518,7 +532,7 @@ it('keeps the generated Fluorite bomb timeline when its ordinary enemy reaches z
     const runtime = new CombatActionSequenceRuntime(f.executor, f.context);
     runtime
       .createSequence(compilation.compileEntry({ $sequence: bombEntry }, 'bomb'))
-      .executeInstant({});
+      .executeInstant();
     if (target.kind === 'enemy') expect(f.context.requestTimelineJump).not.toHaveBeenCalled();
     else expect(f.context.requestTimelineJump).toHaveBeenCalledWith(89);
     expect(f.vitals.health).toBe(0);

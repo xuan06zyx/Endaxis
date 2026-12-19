@@ -4,12 +4,15 @@
  * 元素附着和法术异常在原生 HUD 中由其可见 Buff 与 GPUIBuffNode 展示；
  * 附着的施加记录只标识触发时点，持续状态以 Buff 生命周期为准。
  */
-import type { CombatReceiptEntry, CombatReceiptValue } from '../combat/receipt/combatReceipt';
+import { requireData, requireNumber, requireString } from './receiptFields';
+import type { CombatReceiptEntry } from '../combat/receipt/combatReceipt';
 import { CombatObjectOrigins } from './combatObjectOrigins';
+import { isEnemyTimelineBuffVisible, isRegularEnemyTimelineBuff } from './enemyStatusVisibility';
 import { hasHitOverride, isUnattributedDamageReceipt } from './hitEffectProjection';
 import {
   findBuffTimelineSegmentForDamage,
-  projectBuffIconTimelineMetadata,
+  indexBuffSegments,
+  projectBuffPresentation,
   type BuffTimelineSegment,
 } from './buffTimelineViz';
 
@@ -26,14 +29,14 @@ export function isBuffDamageReceipt(entry: CombatReceiptEntry): boolean {
  * 没有独立可视 Buff 身份、但完整继承了技能释放身份的 Buff 伤害属于技能追加命中。
  * 它应回挂技能块并使用触发命中样式，而不是在敌人状态区制造默认图标。
  */
-export function isSkillFollowupBuffDamageReceipt(
+function isSkillFollowupBuffDamageReceipt(
   entry: CombatReceiptEntry,
   visibleBuffSegments: readonly BuffTimelineSegment[],
-  displayOwners: Readonly<Record<number, BuffTimelineSegment>> = {},
+  owner: BuffTimelineSegment | undefined,
 ): boolean {
   if (
     !isBuffDamageReceipt(entry) ||
-    displayOwners[entry.sequence] !== undefined ||
+    owner !== undefined ||
     entry.targetId !== entry.data?.buffOwnerId ||
     (entry.producedBy?.kind !== 'buff' && entry.producedBy?.kind !== 'globalBuff')
   ) {
@@ -76,50 +79,33 @@ export interface EnemyEffectViz {
   readonly attachmentConversions?: readonly AttachmentConversion[];
 }
 
-/** 伤害回执只可能归属同一目标、Buff ID 与实例的窗口，避免逐次扫描全部状态段。 */
-function indexBuffSegments(segments: readonly BuffTimelineSegment[]) {
-  const byInstance = new Map<string, BuffTimelineSegment[]>();
-  for (const segment of segments) {
-    // 合并展示段的外层实例可能不是产生伤害的成员；保留其所有原始窗口身份。
-    const members = 'members' in segment && Array.isArray(segment.members) ? segment.members : [];
-    const windows = 'windows' in segment && Array.isArray(segment.windows) ? segment.windows : [];
-    const keys = new Set(
-      [segment, ...members, ...windows].map(
-        item => `${item.targetId}\u0000${item.buffId}\u0000${item.instanceId}`,
-      ),
-    );
-    for (const key of keys) {
-      const values = byInstance.get(key) ?? [];
-      values.push(segment);
-      byInstance.set(key, values);
-    }
-  }
-  return byInstance;
-}
-
-function buffSegmentsForDamage(
-  byInstance: ReadonlyMap<string, readonly BuffTimelineSegment[]>,
+/** 延迟命中仍归到产生它的实例中最后开始的状态段，不延长状态寿命。 */
+function lastWindow(
+  segments: readonly BuffTimelineSegment[] | undefined,
   entry: CombatReceiptEntry,
-): readonly BuffTimelineSegment[] {
-  const buffId = entry.data?.buffId;
-  const ownerId = entry.data?.buffOwnerId;
-  const instanceId = entry.data?.buffInstanceId;
-  if (typeof buffId !== 'string' || typeof ownerId !== 'string' || !Number.isInteger(instanceId))
-    return [];
-  return byInstance.get(`${ownerId}\u0000${buffId}\u0000${instanceId}`) ?? [];
+  buffId?: string,
+  instanceId?: number,
+) {
+  let best: BuffTimelineSegment | undefined;
+  for (const segment of segments ?? []) {
+    if (segment.targetId !== entry.targetId || segment.startFrame > entry.frame) continue;
+    if (buffId !== undefined && (segment.buffId !== buffId || segment.instanceId !== instanceId))
+      continue;
+    if (!best || segment.startFrame > best.startFrame) best = segment;
+  }
+  return best;
 }
 
-function projectBuffDamageDisplayOwnersWithIndex(
+function createDamageOwnerLookup(
   entries: readonly CombatReceiptEntry[],
   segments: readonly BuffTimelineSegment[],
   entityBuffs: ReadonlyMap<string, string>,
-  byInstance: ReadonlyMap<string, readonly BuffTimelineSegment[]>,
+  byInstance: ReturnType<typeof indexBuffSegments>,
   origins?: CombatObjectOrigins,
-): Readonly<Record<number, BuffTimelineSegment>> {
-  const owners: Record<number, BuffTimelineSegment> = {};
+) {
+  const entitySegments = new Map<number, BuffTimelineSegment[]>();
   if (entityBuffs.size) {
     origins ??= new CombatObjectOrigins(entries);
-    const entitySegments = new Map<number, BuffTimelineSegment[]>();
     for (const segment of segments) {
       const buff = origins.get({
         kind: 'buff',
@@ -134,28 +120,17 @@ function projectBuffDamageDisplayOwnersWithIndex(
       values.push(segment);
       entitySegments.set(producer.instanceId, values);
     }
-    for (const entry of entries) {
-      if (entry.event !== 'DamageApplied' || entry.producedBy?.kind !== 'abilityEntity') continue;
-      // 按创建实例归属；状态已结束后的巨浪仍挂在最后一段，不延长状态寿命。
-      const candidates = entitySegments
-        .get(entry.producedBy.instanceId)
-        ?.filter(
-          segment => segment.targetId === entry.targetId && segment.startFrame <= entry.frame,
-        );
-      const segment = candidates?.sort((a, b) => b.startFrame - a.startFrame)[0];
-      if (segment) owners[entry.sequence] = segment;
-    }
   }
-  for (const entry of entries) {
-    const abilityDamage =
-      entry.event === 'DamageApplied' && entry.producedBy?.kind === 'abilityEntity';
-    if (
-      owners[entry.sequence] !== undefined ||
-      (!abilityDamage &&
-        (!isBuffDamageReceipt(entry) || entry.targetId !== entry.data?.buffOwnerId)) ||
-      findBuffTimelineSegmentForDamage(entry, buffSegmentsForDamage(byInstance, entry))
-    )
-      continue;
+  return (entry: CombatReceiptEntry): BuffTimelineSegment | undefined => {
+    const abilityDamage = entry.producedBy?.kind === 'abilityEntity';
+    if (abilityDamage) {
+      const assigned = lastWindow(entitySegments.get(entry.producedBy.instanceId), entry);
+      if (assigned) return assigned;
+    } else if (!isBuffDamageReceipt(entry) || entry.targetId !== entry.data?.buffOwnerId) {
+      return undefined;
+    }
+    if (findBuffTimelineSegmentForDamage(entry, byInstance.forDamage(entry))) return undefined;
+    let owner: BuffTimelineSegment | undefined;
     origins ??= new CombatObjectOrigins(entries);
     // 仅沿创建关系查找；增益提供者、触发事件和运行来源都不是展示父级。
     const result = origins.findAncestor(
@@ -165,18 +140,9 @@ function projectBuffDamageDisplayOwnersWithIndex(
         const buffId = node.fact?.data?.buffId;
         if (typeof buffId !== 'string') return false;
         const { ownerId, instanceId } = node.ref;
-        // Buff 结束后创建的能力实体可能延迟命中，仍归到同一实例的最后可见段。
-        // 不延长状态寿命，也不关联后续重新施加的同名 Buff。
-        const segment = abilityDamage
-          ? (byInstance.get(`${ownerId}\u0000${buffId}\u0000${instanceId}`) ?? [])
-              .filter(
-                segment =>
-                  segment.targetId === ownerId &&
-                  segment.instanceId === instanceId &&
-                  segment.buffId === buffId &&
-                  segment.startFrame <= entry.frame,
-              )
-              .sort((a, b) => b.startFrame - a.startFrame)[0]
+        const candidates = byInstance.get(ownerId, instanceId);
+        owner = abilityDamage
+          ? lastWindow(candidates, entry, buffId, instanceId)
           : findBuffTimelineSegmentForDamage(
               {
                 ...entry,
@@ -187,30 +153,38 @@ function projectBuffDamageDisplayOwnersWithIndex(
                   buffInstanceId: node.ref.instanceId,
                 },
               },
-              byInstance.get(`${ownerId}\u0000${buffId}\u0000${instanceId}`) ?? [],
+              candidates ?? [],
             );
-        if (segment) owners[entry.sequence] = segment;
-        return segment !== undefined;
+        return owner !== undefined;
       },
       // Start 可先产生伤害再写入出生回执；时间归属由状态段检查，不截断同帧出生关系。
-      { relations: ['producedBy'], throughSequence: Infinity },
+      { throughSequence: Infinity },
     );
-    if (result.status !== 'found') delete owners[entry.sequence];
-  }
-  return owners;
+    return result.status === 'found' ? owner : undefined;
+  };
 }
 
 export function projectBuffDamageDisplayOwners(
   entries: readonly CombatReceiptEntry[],
   segments: readonly BuffTimelineSegment[],
   entityBuffs: ReadonlyMap<string, string> = new Map(),
+  origins?: CombatObjectOrigins,
 ): Readonly<Record<number, BuffTimelineSegment>> {
-  return projectBuffDamageDisplayOwnersWithIndex(
+  const visible = segments.filter(isEnemyTimelineBuffVisible);
+  const lookup = createDamageOwnerLookup(
     entries,
-    segments,
+    visible,
     entityBuffs,
-    indexBuffSegments(segments),
+    indexBuffSegments(visible),
+    origins,
   );
+  const owners: Record<number, BuffTimelineSegment> = {};
+  for (const entry of entries) {
+    if (entry.event !== 'DamageApplied') continue;
+    const owner = lookup(entry);
+    if (owner) owners[entry.sequence] = owner;
+  }
+  return owners;
 }
 
 export interface AttachmentConversion {
@@ -222,37 +196,6 @@ export interface AttachmentConversion {
   readonly outputInstanceId: number;
 }
 
-function requireData(entry: CombatReceiptEntry): Readonly<Record<string, CombatReceiptValue>> {
-  if (entry.data === undefined) {
-    throw new Error(`receipt ${entry.sequence} '${entry.event}' has no data`);
-  }
-  return entry.data;
-}
-
-function requireNumber(
-  entry: CombatReceiptEntry,
-  data: Readonly<Record<string, CombatReceiptValue>>,
-  key: string,
-): number {
-  const value = data[key];
-  if (typeof value !== 'number' || !Number.isFinite(value)) {
-    throw new Error(`receipt ${entry.sequence} '${entry.event}' has no finite ${key}`);
-  }
-  return value;
-}
-
-function requireString(
-  entry: CombatReceiptEntry,
-  data: Readonly<Record<string, CombatReceiptValue>>,
-  key: string,
-): string {
-  const value = data[key];
-  if (typeof value !== 'string' || value.length === 0) {
-    throw new Error(`receipt ${entry.sequence} '${entry.event}' has no ${key}`);
-  }
-  return value;
-}
-
 /**
  * 持续状态不在这里生成 segment：原生可见 Buff 生命周期是唯一展示身份。
  */
@@ -262,21 +205,40 @@ export function projectEnemyEffectViz(
   entityBuffs: ReadonlyMap<string, string> = new Map(),
   targetId?: string,
 ): EnemyEffectViz {
-  return projectEnemyEffectVizesForTargets(
-    entries,
-    endFrame,
+  return projectTimelineEffects(entries, endFrame, {
     entityBuffs,
-    targetId === undefined ? undefined : [targetId],
-  ).get(targetId)!;
+    targetIds: targetId === undefined ? undefined : [targetId],
+  }).enemies.get(targetId)!;
 }
 
-/** 多敌人总览共享一次 Buff 投影和回执来源索引。 */
-export function projectEnemyEffectVizesForTargets(
+interface TimelineEffectOptions {
+  readonly entityBuffs?: ReadonlyMap<string, string>;
+  readonly targetIds?: readonly string[];
+  readonly origins?: CombatObjectOrigins;
+  /** 物理异常行合并破防和异常，只使用实际绘制的状态段。 */
+  readonly physicalStatuses?: readonly BuffTimelineSegment[];
+  /** 模拟回执里的构筑初始化动作也带有 castId，只有已发布方案的技能块能显示命中。 */
+  readonly hasSkillCast?: (castId: string) => boolean;
+}
+
+/** 同一份回执只判断一次伤害的展示归属。能力实体还可以在敌人状态上显示来源。 */
+export function projectTimelineEffects(
   entries: readonly CombatReceiptEntry[],
   endFrame: number,
-  entityBuffs: ReadonlyMap<string, string> = new Map(),
-  targetIds?: readonly string[],
-): ReadonlyMap<string | undefined, EnemyEffectViz> {
+  {
+    entityBuffs = new Map(),
+    targetIds,
+    origins = new CombatObjectOrigins(entries),
+    physicalStatuses = [],
+    hasSkillCast,
+  }: TimelineEffectOptions = {},
+): {
+  readonly buffs: readonly BuffTimelineSegment[];
+  enemies: ReadonlyMap<string | undefined, EnemyEffectViz>;
+  skillDamages: readonly CombatReceiptEntry[];
+  /** 与技能命中分开显示的伤害，可能和技能同帧同 hitId。 */
+  standaloneDamages: readonly CombatReceiptEntry[];
+} {
   if (!Number.isInteger(endFrame) || endFrame < 0) {
     throw new RangeError('endFrame must be a non-negative integer');
   }
@@ -290,33 +252,44 @@ export function projectEnemyEffectVizesForTargets(
   >();
   for (const id of targetIds ?? [undefined])
     targets.set(id, { markers: [], damageHits: [], attachmentConversions: [] });
-  const buffSegments = projectBuffIconTimelineMetadata(entries, endFrame);
-  const byInstance = indexBuffSegments(buffSegments);
-  const origins = new CombatObjectOrigins(entries);
-  const damageDisplayOwners = projectBuffDamageDisplayOwnersWithIndex(
+  const { visible: buffs, icons } = projectBuffPresentation(entries, endFrame);
+  // 图标元数据只用于独立命中。隐藏的中间 Buff 不占用伤害的展示位置。
+  const displaySegments = buffs.filter(isRegularEnemyTimelineBuff);
+  displaySegments.push(...physicalStatuses);
+  const byInstance = indexBuffSegments(displaySegments);
+  const damageDisplayOwners: Record<number, BuffTimelineSegment> = {};
+  const lookup = createDamageOwnerLookup(
     entries,
-    buffSegments,
+    displaySegments,
     entityBuffs,
     byInstance,
     origins,
   );
+  const skillDamages: CombatReceiptEntry[] = [];
+  const standaloneDamages: CombatReceiptEntry[] = [];
   for (const entry of entries) {
-    const result = targets.get(targetIds === undefined ? undefined : entry.targetId);
-    if (result === undefined) continue;
+    if (
+      entry.event !== 'DamageApplied' &&
+      entry.event !== 'ElementalInflictionApplied' &&
+      entry.event !== 'ElementalAttachmentConverted'
+    )
+      continue;
+    const owner = entry.event === 'DamageApplied' ? lookup(entry) : undefined;
+    if (owner) damageDisplayOwners[entry.sequence] = owner;
     const enemyBuffDamage =
       isBuffDamageReceipt(entry) &&
       entry.targetId === entry.data?.buffOwnerId &&
-      !isSkillFollowupBuffDamageReceipt(
-        entry,
-        buffSegmentsForDamage(byInstance, entry),
-        damageDisplayOwners,
-      );
-    if (
-      (entry.event === 'DamageApplied' && typeof entry.data?.spellBurstType === 'string') ||
-      enemyBuffDamage ||
-      damageDisplayOwners[entry.sequence] !== undefined ||
-      isUnattributedDamageReceipt(entry, origins)
-    ) {
+      !isSkillFollowupBuffDamageReceipt(entry, byInstance.forDamage(entry), owner);
+    const standalone =
+      entry.event === 'DamageApplied' &&
+      (enemyBuffDamage ||
+        typeof entry.data?.spellBurstType === 'string' ||
+        (typeof entry.data?.castId === 'string' && hasSkillCast?.(entry.data.castId) === false));
+    if (entry.event === 'DamageApplied')
+      (standalone ? standaloneDamages : skillDamages).push(entry);
+    const result = targets.get(targetIds === undefined ? undefined : entry.targetId);
+    if (result === undefined) continue;
+    if (standalone || owner !== undefined || isUnattributedDamageReceipt(entry, origins)) {
       result.damageHits.push(entry);
       if (typeof entry.data?.spellBurstType === 'string') {
         result.markers.push({
@@ -335,37 +308,38 @@ export function projectEnemyEffectVizesForTargets(
         result.markers.push({
           frame: entry.frame,
           kind: 'attachmentTrigger',
-          element: requireString(entry, data, 'requestedElement'),
+          element: requireString(entry, 'requestedElement'),
         });
       }
       continue;
     }
     if (entry.event === 'ElementalAttachmentConverted') {
-      const data = requireData(entry);
       if (!entry.targetId) throw new Error(`receipt ${entry.sequence} has no conversion target`);
       result.attachmentConversions.push({
         frame: entry.frame,
         targetId: entry.targetId,
-        consumedBuffId: requireString(entry, data, 'consumedBuffId'),
-        consumedInstanceId: requireNumber(entry, data, 'consumedInstanceId'),
-        outputBuffId: requireString(entry, data, 'outputBuffId'),
-        outputInstanceId: requireNumber(entry, data, 'outputInstanceId'),
+        consumedBuffId: requireString(entry, 'consumedBuffId'),
+        consumedInstanceId: requireNumber(entry, 'consumedInstanceId'),
+        outputBuffId: requireString(entry, 'outputBuffId'),
+        outputInstanceId: requireNumber(entry, 'outputInstanceId'),
       });
       continue;
     }
   }
-  return new Map(
+  const hasOwners = Object.keys(damageDisplayOwners).length > 0;
+  const enemies = new Map(
     [...targets].map(([id, result]) => [
       id,
       {
         markers: result.markers,
-        ...(Object.keys(damageDisplayOwners).length ? { damageDisplayOwners } : {}),
+        ...(hasOwners ? { damageDisplayOwners } : {}),
         ...(result.damageHits.length ? { damageHits: result.damageHits } : {}),
-        ...(result.damageHits.length && buffSegments.length ? { damageBuffs: buffSegments } : {}),
+        ...(result.damageHits.length && icons.length ? { damageBuffs: icons } : {}),
         ...(result.attachmentConversions.length
           ? { attachmentConversions: result.attachmentConversions }
           : {}),
       },
     ]),
   );
+  return { enemies, skillDamages, standaloneDamages, buffs };
 }

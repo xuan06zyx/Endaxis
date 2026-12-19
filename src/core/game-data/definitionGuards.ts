@@ -4,7 +4,6 @@ import {
   OPERATOR_PASSIVE_ABILITY_EVENTS,
   type OperatorPassiveAbilityEvent,
 } from '../../../packages/game-data-contract/src/operators.ts';
-import type { ImageRef } from '../../../packages/game-data-contract/src/primitives';
 import type { SkillSettingResources } from '../../../packages/game-data-contract/src/skillSettingResources.ts';
 
 /** 判断外部值是否是受支持的干员被动事件名。 */
@@ -57,10 +56,25 @@ export function parseSkillSettingResources(value: unknown): SkillSettingResource
     atbConsumedDefaultUspGainOther: read('atbConsumedDefaultUspGainOther'),
   };
 }
-/** 图片身份的语法校验；是否存在由应用资源目录或候选发布校验负责。 */
-export function isImageRef(value: unknown): value is ImageRef {
-  return (
-    typeof value === 'string' &&
-    /^[a-z][a-z0-9_-]*:[a-zA-Z0-9_-]+(?:\/[a-zA-Z0-9_-]+)*$/.test(value)
-  );
+/** 配置、定义校验和发射求值共用。上一时点与结束帧只在已知时参与比较。 */
+export function projectileFrameIssue(
+  frame: number,
+  previous = -1,
+  endFrame = Infinity,
+): string | undefined {
+  if (!Number.isSafeInteger(frame) || frame < 0)
+    return 'expected a non-negative safe integer frame';
+  if (frame <= previous) return 'expected strictly increasing callback frames';
+  if (frame > endFrame) return 'callback occurs after projectile end';
+}
+
+/** 碰撞和阻挡互斥时，先判定一次命中，再按较晚的落地时点处理未命中。 */
+export function projectileCollisionOrBlockIssue(
+  hit: readonly unknown[] | undefined,
+  block: readonly unknown[] | undefined,
+): string | undefined {
+  if (hit?.length !== 1 || block?.length !== 1)
+    return 'collisionOrBlock requires one hit frame and one block frame';
+  if (typeof hit[0] === 'number' && typeof block[0] === 'number' && hit[0] >= block[0])
+    return 'collisionOrBlock requires block after hit';
 }

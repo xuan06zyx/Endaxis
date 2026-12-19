@@ -1,5 +1,5 @@
 import { getEnemyRuntimeDefinitionId } from '../../../core/game-data/enemyDefinition';
-import { projectPoiseCurveFromReceipt } from '../../../core/projection/poiseCurves';
+import { projectPoiseCurve, readPoiseChanges } from '../../../core/projection/poiseCurves';
 import { compileScenarioEnemy } from '../../../core/compiler/compileScenarioEnemy';
 import {
   resolveEnemyBirthValues,
@@ -63,6 +63,18 @@ function setup(root: string, supplied?: EnemyDefinition) {
   const service = createScenarioSimulationService(repository);
   return { scenario, track, service };
 }
+
+it('聂菲斯Ⅶ保留存档引用的出生配置，并按当前关卡的黑板计算生命上限', () => {
+  const definition = gameDataRepository.getEnemy('eny-0079-nefarp2-hdg035')!;
+  const enemy = createDefinitionEnemyDocument(definition, 95, 30, {
+    stageId: 'indie_hard035_n7',
+    spawnId: 'eny_0079_nefarp2_hdg035:95:346954002496',
+    enemyId: 'eny_0079_nefarp2_hdg035',
+    templateId: 'eny-0079-nefarp2',
+  });
+  enemy.birthEffects = { enabledBuffs: ['stage:7:buff_common_maxhpup'] };
+  expect(compileScenarioEnemy(enemy, gameDataRepository).health).toBeCloseTo(enemy.editable.hp * 2);
+});
 
 it('出生抗性覆盖参与真实伤害结算，切面恢复保持句柄', () => {
   const { scenario, service } = setup('buff_common_BalanceResistance');
@@ -310,11 +322,10 @@ it.each(['buff_common_maxpoiseadd', 'buff_dung_maxpoisemulti'])(
     const expected = resolveEnemyBirthValues(enemy, definition, 30, spawn).stagger.maximum;
     expect(entries.find(e => e.event === 'MaxPoiseChanged')?.data?.maxPoise).toBeCloseTo(expected);
     const initial = compileScenarioEnemy(enemy, gameDataRepository).stagger.maximum;
-    const curve = projectPoiseCurveFromReceipt(
+    const curve = projectPoiseCurve(
       { poise: initial, maxPoise: initial },
-      entries,
+      readPoiseChanges(entries, firstScenarioEnemy(scenario).id),
       -scenario.battle.prepFrames,
-      firstScenarioEnemy(scenario).id,
     );
     expect(curve.maxValue).toBeCloseTo(expected);
     expect(curve.points.at(-1)?.value).toBeCloseTo(

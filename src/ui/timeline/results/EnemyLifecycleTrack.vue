@@ -1,19 +1,27 @@
 <script setup lang="ts">
+import { formatFrameSeconds } from '../timeFormatting';
+import { useTimelineEditorAccess } from '@/ui/timeline/timelineEditorAccess';
+import { createUuid } from '../../../platform/uuid';
 import TimelineStatusIcon from './TimelineStatusIcon.vue';
 import { enemyLifecycleMarkerBounds } from './enemyLifecycleEditing';
 import { enemyPresenceMarkerKey, layoutEnemyLifecycleMarkers } from './enemyLifecycleMarkerLayout';
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { EaButton, EaCloseIcon, EaInput, EaNumberInput, EaPlusIcon } from '../../../design-system';
-import TimelineMenuActionIcon from '../interaction/TimelineMenuActionIcon.vue';
+import TimelineMenuButton from '../interaction/TimelineMenuButton.vue';
+import TimelineMenuAction from '../interaction/TimelineMenuAction.vue';
 import TimelineContextMenuPortal from '../interaction/TimelineContextMenuPortal.vue';
 import EnemyLifecycleMenuIcon from './EnemyLifecycleMenuIcon.vue';
-import type { EnemyLifecycleDocument } from '../../../core/project/schema';
+import { PROJECT_FPS, type EnemyLifecycleDocument } from '../../../core/project/schema';
 import type { InteractionLease } from '../../interaction/interactionSession';
 import { snapTimelineFrame } from '../interaction/timelineSnap';
 import { passedTimelineDragThreshold } from '../interaction/timelineDragThreshold';
 import { useInteractionSession } from '../../interaction/interactionSessionContext';
-import { usePopoverInteractionBoundary } from '../../interaction/usePopoverInteractionBoundary';
+
+import { useMonitorScroll } from './monitorScroll';
+const vMonitorScroll = useMonitorScroll();
+
+const { scenarioReadOnly } = useTimelineEditorAccess();
 const props = defineProps<{
   iconSize?: number;
   targetSwitches?: readonly { id: string; frame: number }[];
@@ -24,7 +32,6 @@ const props = defineProps<{
   endFrame: number;
   automaticDeath: boolean;
   actualDeathFrame?: number;
-  readOnly: boolean;
   canPaste?: boolean;
   name: string;
   customName?: string;
@@ -33,7 +40,6 @@ const props = defineProps<{
   removable: boolean;
   framePx: (frame: number) => number;
   pxFrame: (px: number) => number;
-  scrollLeft: number;
   snapFrames: number;
 }>();
 const emit = defineEmits<{
@@ -119,7 +125,6 @@ const menu = ref<{ x: number; y: number; frame: number; marker?: Marker }>();
 const coincidentMarkers = computed(() =>
   menu.value?.marker ? markers.value.filter(marker => marker.frame === menu.value!.frame) : [],
 );
-const menuElement = ref<HTMLElement>();
 const drag = ref<{
   marker: Marker;
   x: number;
@@ -142,17 +147,10 @@ function cancelDrag() {
   if (previous?.element.hasPointerCapture(previous.pointerId))
     previous.element.releasePointerCapture(previous.pointerId);
 }
-usePopoverInteractionBoundary(
-  session,
-  () => !!menu.value,
-  () => {
-    menu.value = undefined;
-  },
-);
 watch(
   () => [
     props.lifecycle,
-    props.readOnly,
+    scenarioReadOnly.value,
     props.automaticDeath,
     props.initialFrame,
     props.minimumEditableFrame,
@@ -172,7 +170,7 @@ function clampFrame(frame: number, id?: string) {
   return Math.max(min, Math.min(max, Math.round(frame)));
 }
 function setFrame(marker: Marker, frame: number) {
-  if (props.readOnly || !Number.isFinite(frame)) return;
+  if (scenarioReadOnly.value || !Number.isFinite(frame)) return;
   frame = clampFrame(frame, marker.id);
   if (marker.id.startsWith('target:')) {
     if (!canTargetAtFrame(frame)) return;
@@ -197,7 +195,7 @@ function setFrame(marker: Marker, frame: number) {
   menu.value = undefined;
 }
 function startDrag(event: PointerEvent, marker: Marker) {
-  if (drag.value || props.readOnly || event.button !== 0) return;
+  if (drag.value || scenarioReadOnly.value || event.button !== 0) return;
   suppressDetailClick = false;
   emit('select');
   menu.value = undefined;
@@ -245,7 +243,7 @@ function endDrag(event: PointerEvent) {
   cancelDrag();
   if (d && d.frame !== d.marker.frame) setFrame(d.marker, d.frame);
 }
-async function openMenu(event: MouseEvent | KeyboardEvent, marker?: Marker) {
+function openMenu(event: MouseEvent | KeyboardEvent, marker?: Marker) {
   emit('select');
   const element = event.currentTarget;
   if (!(element instanceof HTMLElement)) return;
@@ -256,22 +254,13 @@ async function openMenu(event: MouseEvent | KeyboardEvent, marker?: Marker) {
     marker?.frame ??
     clampFrame(
       snapTimelineFrame(
-        props.pxFrame(x - anchor.left + props.scrollLeft),
+        props.pxFrame(x - anchor.left),
         props.snapFrames,
         props.endFrame,
         props.initialFrame,
       ),
     );
-  await showMenu(x, y, frame, marker?.id === 'spawn' ? undefined : marker);
-}
-async function showMenu(x: number, y: number, frame: number, marker?: Marker) {
-  menu.value = { x, y, frame, marker };
-  await nextTick();
-  const rect = menuElement.value?.getBoundingClientRect();
-  if (rect && menu.value) {
-    menu.value.x = Math.max(6, Math.min(x, window.innerWidth - rect.width - 6));
-    menu.value.y = Math.max(6, Math.min(y, window.innerHeight - rect.height - 6));
-  }
+  menu.value = { x, y, frame, marker: marker?.id === 'spawn' ? undefined : marker };
 }
 const presenceAtMenu = computed(() => {
   let present = true;
@@ -289,7 +278,7 @@ function canTargetAtFrame(frame: number): boolean {
   return present;
 }
 function addEvent(kind: 'presence' | 'death') {
-  if (!menu.value || props.readOnly) return;
+  if (!menu.value || scenarioReadOnly.value) return;
   const frame = menu.value.frame;
   if (kind === 'death') emit('update', { ...value.value, deathFrame: frame });
   else
@@ -297,14 +286,14 @@ function addEvent(kind: 'presence' | 'death') {
       ...value.value,
       presenceChanges: [
         ...value.value.presenceChanges.filter(change => change.frame !== frame),
-        { id: crypto.randomUUID(), frame, present: !presenceAtMenu.value },
+        { id: createUuid(), frame, present: !presenceAtMenu.value },
       ].sort((a, b) => a.frame - b.frame),
     });
   menu.value = undefined;
 }
 function removeMarker() {
   const marker = menu.value?.marker;
-  if (!marker || marker.id === 'spawn' || props.readOnly) return;
+  if (!marker || marker.id === 'spawn' || scenarioReadOnly.value) return;
   if (marker.id.startsWith('target:')) {
     emit('removeTarget', marker.id.slice(7));
     menu.value = undefined;
@@ -322,85 +311,77 @@ function removeMarker() {
     });
   menu.value = undefined;
 }
-function outside(event: PointerEvent) {
-  if (event.target instanceof Node && !menuElement.value?.contains(event.target))
-    menu.value = undefined;
-}
 onMounted(() => {
-  window.addEventListener('pointerdown', outside, true);
   window.addEventListener('blur', cancelDrag);
 });
 onBeforeUnmount(() => {
   cancelDrag();
-  window.removeEventListener('pointerdown', outside, true);
   window.removeEventListener('blur', cancelDrag);
 });
 </script>
 <template>
-  <div
-    class="enemy-life-track"
-    :style="{ '--enemy-icon-size': `${iconSize ?? 28}px` }"
-    @contextmenu.prevent.stop="openMenu($event)"
-  >
-    <slot />
-    <component
-      :is="marker.id === 'spawn' ? TimelineStatusIcon : 'button'"
-      :as="marker.id === 'spawn' ? 'button' : undefined"
-      :size="iconSize ?? 28"
-      v-for="marker in markers"
-      :key="marker.id"
-      class="life-marker"
-      :class="{
-        'life-avatar': marker.id === 'spawn',
-        'life-target': marker.id.startsWith('target:'),
-        'is-actual-death': marker.id === 'death' && actualDeathFrame === marker.frame,
-        selected: marker.id === 'spawn' && selected,
-      }"
-      :disabled="readOnly && marker.id !== 'spawn'"
-      :aria-label="marker.id === 'spawn' ? name : marker.label"
-      :title="`${name} · ${marker.label} · ${(marker.frame / 30).toFixed(2)}s`"
-      :style="{
-        ...markerStyle(marker.id),
-        left:
-          framePx(drag?.marker.id === marker.id ? drag.frame : marker.frame) - scrollLeft + 'px',
-      }"
-      @pointerdown.stop="startDrag($event, marker)"
-      @pointermove="moveDrag"
-      @pointerup="endDrag"
-      @pointercancel="cancelDrag"
-      @lostpointercapture="cancelDrag"
-      @click.stop="emit('select')"
-      @dblclick.stop="!suppressDetailClick && emit('openDetail')"
-      @keydown.enter.prevent.stop="openMenu($event, marker)"
-      @keydown.space.prevent.stop="openMenu($event, marker)"
-      @contextmenu.prevent.stop="openMenu($event, marker)"
+  <div class="enemy-life-track" :style="{ '--enemy-icon-size': `${iconSize ?? 28}px` }">
+    <div
+      v-monitor-scroll.left
+      class="enemy-life-content"
+      @contextmenu.prevent.stop="openMenu($event)"
     >
-      <template v-if="marker.id === 'spawn'">
-        <img v-if="icon" :src="icon" alt="" draggable="false" />
-        <span v-else>?</span>
-      </template>
-      <span v-else-if="marker.id.startsWith('target:')" class="target-cursor" aria-hidden="true" />
-      <EnemyLifecycleMenuIcon
-        v-else-if="marker.id.startsWith('presence:')"
-        :kind="marker.menuIcon ?? 'enter'"
-        class="presence-glyph"
-      />
-      <EaCloseIcon v-else-if="marker.id === 'death'" size="1em" />
-      <span v-if="drag?.marker.id === marker.id" class="drag-time"
-        >{{ (drag.frame / 30).toFixed(2) }}s</span
+      <slot />
+      <component
+        :is="marker.id === 'spawn' ? TimelineStatusIcon : 'button'"
+        :as="marker.id === 'spawn' ? 'button' : undefined"
+        :size="iconSize ?? 28"
+        v-for="marker in markers"
+        :key="marker.id"
+        class="life-marker"
+        :class="{
+          'life-avatar': marker.id === 'spawn',
+          'life-target': marker.id.startsWith('target:'),
+          'is-actual-death': marker.id === 'death' && actualDeathFrame === marker.frame,
+          selected: marker.id === 'spawn' && selected,
+        }"
+        :disabled="scenarioReadOnly && marker.id !== 'spawn'"
+        :aria-label="marker.id === 'spawn' ? name : marker.label"
+        :title="`${name} · ${marker.label} · ${formatFrameSeconds(marker.frame, 'fixed')}`"
+        :style="{
+          ...markerStyle(marker.id),
+          left: framePx(drag?.marker.id === marker.id ? drag.frame : marker.frame) + 'px',
+        }"
+        @pointerdown.stop="startDrag($event, marker)"
+        @pointermove="moveDrag"
+        @pointerup="endDrag"
+        @pointercancel="cancelDrag"
+        @lostpointercapture="cancelDrag"
+        @click.stop="emit('select')"
+        @dblclick.stop="!suppressDetailClick && emit('openDetail')"
+        @keydown.enter.prevent.stop="openMenu($event, marker)"
+        @keydown.space.prevent.stop="openMenu($event, marker)"
+        @contextmenu.prevent.stop="openMenu($event, marker)"
       >
-    </component>
-    <TimelineContextMenuPortal>
-      <div
-        v-if="menu"
-        ref="menuElement"
-        class="enemy-life-menu timeline-context-menu"
-        :style="{ left: menu.x + 'px', top: menu.y + 'px' }"
-        @pointerdown.stop
-        @contextmenu.prevent
-      >
-        <header class="menu-header">
-          {{ name }} · {{ menu.marker?.label ?? (menu.frame / 30).toFixed(2) + 's' }}
+        <template v-if="marker.id === 'spawn'">
+          <img v-if="icon" :src="icon" alt="" draggable="false" />
+          <span v-else>?</span>
+        </template>
+        <span
+          v-else-if="marker.id.startsWith('target:')"
+          class="target-cursor"
+          aria-hidden="true"
+        />
+        <EnemyLifecycleMenuIcon
+          v-else-if="marker.id.startsWith('presence:')"
+          :kind="marker.menuIcon ?? 'enter'"
+          class="presence-glyph"
+        />
+        <EaCloseIcon v-else-if="marker.id === 'death'" size="1em" />
+        <span v-if="drag?.marker.id === marker.id" class="drag-time">{{
+          formatFrameSeconds(drag.frame, 'fixed')
+        }}</span>
+      </component>
+    </div>
+    <TimelineContextMenuPortal class="enemy-life-menu" :position="menu" @close="menu = undefined">
+      <template v-if="menu"
+        ><header class="menu-header">
+          {{ name }} · {{ menu.marker?.label ?? formatFrameSeconds(menu.frame, 'fixed') }}
         </header>
         <div v-if="coincidentMarkers.length > 1" class="coincident-markers">
           <EaButton
@@ -413,101 +394,71 @@ onBeforeUnmount(() => {
             {{ marker.label }}</EaButton
           >
         </div>
-        <EaButton
-          class="menu-item"
-          variant="ghost"
-          size="sm"
+        <TimelineMenuAction
+          action="copy"
           @click="
             menu = undefined;
             emit('copy');
           "
-          ><TimelineMenuActionIcon action="copy" />
-          <span>{{ t('common.copy') }}</span>
-          <kbd>Ctrl+C</kbd></EaButton
-        >
-        <EaButton
-          class="menu-item"
-          variant="ghost"
-          size="sm"
-          :disabled="readOnly || !canPaste"
+        />
+        <TimelineMenuAction
+          action="paste"
+          :disabled="scenarioReadOnly || !canPaste"
           @click="
             menu = undefined;
             emit('paste');
           "
-          ><TimelineMenuActionIcon action="paste" />
-          <span>{{ t('common.paste') }}</span>
-          <kbd>Ctrl+V</kbd></EaButton
-        >
+        />
         <div class="divider" />
         <template v-if="menu.marker">
-          <label
+          <label class="marker-time"
             >{{ t('timeline.enemies.timeSeconds') }}
             <EaNumberInput
               compact
-              :model-value="menu.marker.frame / 30"
-              :min="bounds(menu.marker.id)[0] / 30"
-              :max="bounds(menu.marker.id)[1] / 30"
+              :model-value="menu.marker.frame / PROJECT_FPS"
+              :min="bounds(menu.marker.id)[0] / PROJECT_FPS"
+              :max="bounds(menu.marker.id)[1] / PROJECT_FPS"
               :precision="2"
-              :step="1 / 30"
-              :disabled="readOnly"
+              :step="1 / PROJECT_FPS"
+              :disabled="scenarioReadOnly"
               @change="
-                value => value !== undefined && menu?.marker && setFrame(menu.marker, value * 30)
+                value =>
+                  value !== undefined && menu?.marker && setFrame(menu.marker, value * PROJECT_FPS)
               "
             />
           </label>
-          <EaButton
+          <TimelineMenuAction
+            action="delete"
             v-if="menu.marker.id !== 'spawn'"
-            class="menu-item delete-item"
-            variant="ghost"
-            size="sm"
-            :disabled="readOnly"
+            :disabled="scenarioReadOnly"
             @click="removeMarker"
-            ><TimelineMenuActionIcon action="delete" />
-            <span>{{ t('common.delete') }}</span></EaButton
-          >
+            hide-shortcut
+          />
         </template>
         <template v-else>
-          <EaButton
-            class="menu-item"
-            variant="ghost"
-            size="sm"
-            :disabled="readOnly"
+          <TimelineMenuButton
+            :disabled="scenarioReadOnly"
             @click="
               menu = undefined;
               emit('add');
             "
             ><span class="menu-icon" aria-hidden="true"><EaPlusIcon /></span>
-            <span>{{ t('timeline.enemies.add') }}</span></EaButton
+            <span>{{ t('timeline.enemies.add') }}</span></TimelineMenuButton
           >
-          <EaButton
-            class="menu-item"
-            variant="ghost"
-            size="sm"
-            :disabled="readOnly"
-            @click="addEvent('presence')"
-          >
+          <TimelineMenuButton :disabled="scenarioReadOnly" @click="addEvent('presence')">
             <span class="menu-icon" aria-hidden="true"
               ><EnemyLifecycleMenuIcon :kind="presenceAtMenu ? 'exit' : 'enter'"
             /></span>
             <span>{{
               t(presenceAtMenu ? 'timeline.enemies.exit' : 'timeline.enemies.enter')
             }}</span>
-          </EaButton>
-          <EaButton
-            class="menu-item"
-            variant="ghost"
-            size="sm"
-            :disabled="readOnly"
-            @click="addEvent('death')"
-          >
+          </TimelineMenuButton>
+          <TimelineMenuButton :disabled="scenarioReadOnly" @click="addEvent('death')">
             <span class="menu-icon" aria-hidden="true"><EaCloseIcon /></span>
             <span>{{ t('timeline.enemies.manualDeath') }}</span>
-          </EaButton>
-          <EaButton
-            class="menu-item"
-            variant="ghost"
-            size="sm"
-            :disabled="readOnly || !canTargetAtFrame(menu.frame)"
+          </TimelineMenuButton>
+          <TimelineMenuButton
+            :disabled="scenarioReadOnly || !canTargetAtFrame(menu.frame)"
             @click="
               emit('setTarget', menu.frame);
               menu = undefined;
@@ -515,32 +466,29 @@ onBeforeUnmount(() => {
             ><span class="menu-icon" aria-hidden="true"
               ><EnemyLifecycleMenuIcon kind="target"
             /></span>
-            <span>{{ t('timeline.enemies.setMainTarget') }}</span></EaButton
+            <span>{{ t('timeline.enemies.setMainTarget') }}</span></TimelineMenuButton
           >
           <template v-if="removable">
-            <label
+            <label class="marker-time"
               >{{ t('timeline.enemies.name')
               }}<EaInput
                 v-model="draftName"
                 :placeholder="name"
-                :disabled="readOnly"
+                :disabled="scenarioReadOnly"
                 @change="emit('rename', $event)"
             /></label>
-            <EaButton
-              class="menu-item delete-item"
-              variant="ghost"
-              size="sm"
-              :disabled="readOnly"
+            <TimelineMenuAction
+              action="delete"
+              :disabled="scenarioReadOnly"
               @click="
                 emit('remove');
                 menu = undefined;
               "
-              ><TimelineMenuActionIcon action="delete" />
-              <span>{{ t('common.delete') }}</span></EaButton
-            >
+              hide-shortcut
+            />
           </template>
         </template>
-      </div>
+      </template>
     </TimelineContextMenuPortal>
   </div>
 </template>
@@ -548,6 +496,10 @@ onBeforeUnmount(() => {
 .enemy-life-track {
   position: relative;
   overflow: clip;
+}
+.enemy-life-content {
+  position: absolute;
+  inset: 0;
 }
 .life-marker {
   position: absolute;
@@ -592,6 +544,17 @@ onBeforeUnmount(() => {
   z-index: 3;
   color: #ed7272;
 }
+html[data-theme='light'] .life-marker {
+  color: var(--ea-gold-ink);
+}
+html[data-theme='light'] .life-marker:hover,
+html[data-theme='light'] .life-target {
+  color: var(--ea-primary-fg);
+  filter: none;
+}
+html[data-theme='light'] .life-marker.is-actual-death {
+  color: var(--ea-danger);
+}
 .target-cursor {
   width: calc(var(--enemy-icon-size, 28px) * 0.4);
   height: 100%;
@@ -627,9 +590,6 @@ onBeforeUnmount(() => {
   white-space: nowrap;
   pointer-events: none;
 }
-.enemy-life-menu {
-  min-width: 220px;
-}
 .coincident-markers {
   display: flex;
   gap: 6px;
@@ -645,13 +605,13 @@ onBeforeUnmount(() => {
   flex: none;
   margin-right: 4px;
 }
-.enemy-life-menu label {
+.marker-time {
   display: flex;
   align-items: center;
   gap: 8px;
   padding: 8px 12px;
 }
-.enemy-life-menu label > :last-child {
+.marker-time > :last-child {
   width: 110px;
 }
 </style>

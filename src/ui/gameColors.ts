@@ -116,15 +116,6 @@ export function lightenColor(hex: string, amount: number): string {
   return toHexRgb(rgb.r + (255 - rgb.r) * a, rgb.g + (255 - rgb.g) * a, rgb.b + (255 - rgb.b) * a);
 }
 
-/**
- * Opaque pastel fill for light timeline tracks.
- * Translucent rgba bleeds into cool-gray chrome and grid lines — use solid tints instead.
- * @param wash 0–1 how much white to mix (higher = paler)
- */
-export function solidFillForLightTrack(hex: string, wash = 0.5): string {
-  return lightenColor(hex, wash);
-}
-
 /** Darken a hex color by mixing with black. Amount 0–1. */
 function darkenColor(hex: string, amount: number): string {
   const rgb = parseHexRgb(hex);
@@ -146,11 +137,7 @@ function relativeLuminance(hex: string): number {
 
 const adaptColorForLightSurfaceCache = new Map<string, string>();
 
-/**
- * On light chrome, very pale business colors (physical beige, white skill, link yellow)
- * wash out. Darken only when luminance is high — keep the curve mild so saturated
- * brights (e.g. combo/link #fdd900) stay vivid after opaque pastel wash.
- */
+/** 亮色轨道上只压低高亮度连线的明度，保留原有色相。 */
 export function adaptColorForLightSurface(hex: string): string {
   const key = String(hex || '');
   const cached = adaptColorForLightSurfaceCache.get(key);
@@ -159,10 +146,38 @@ export function adaptColorForLightSurface(hex: string): string {
   const lum = relativeLuminance(key);
   let next = key;
   if (lum >= 0.52) {
-    // Milder than before: link ~0.18 darken (was ~0.31); white capped at 0.28 (was 0.52).
     const amount = 0.1 + ((lum - 0.52) / 0.48) * 0.18;
     next = darkenColor(key, Math.min(0.28, amount));
   }
   adaptColorForLightSurfaceCache.set(key, next);
   return next;
+}
+
+const lightTrackCache = new Map<
+  string,
+  Readonly<{ fill: string; attackFill: string; edge: string; ink: string }>
+>();
+
+/** 亮色技能块用原色调出底色，描边和计时文字单独控制对比度。 */
+export function lightTrackColors(hex: string) {
+  const cached = lightTrackCache.get(hex);
+  if (cached) return cached;
+
+  const luminance = relativeLuminance(hex);
+  // Approximate the sRGB transfer curve, leaving headroom for channel rounding.
+  const shade = (limit: number) =>
+    luminance <= limit ? hex : darkenColor(hex, 1 - Math.sqrt(limit / luminance));
+  const rgb = parseHexRgb(hex);
+  const neutral = rgb && rgb.r === rgb.g && rgb.g === rgb.b;
+  // 物理和普攻缺少色相提示，限制银灰底的亮度，深轮廓用来区分浅灰持续条。
+  const tint = neutral ? shade(0.3) : hex;
+  const ink = shade(0.08);
+  const colors = {
+    fill: lightenColor(tint, 0.72),
+    attackFill: lightenColor(tint, 0.84),
+    edge: neutral ? ink : shade(0.18),
+    ink,
+  };
+  lightTrackCache.set(hex, colors);
+  return colors;
 }

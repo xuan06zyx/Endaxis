@@ -1,11 +1,14 @@
 <script setup lang="ts">
+import { TRACK_GEAR_SLOTS, type TrackGearSlot } from '../../../core/project/trackEquipment';
+import { useTimelineEditorAccess } from '@/ui/timeline/timelineEditorAccess';
 /**
  * 时间轴单轨固定头部，只展示定义身份和稳定配装槽位。
  * 选择、排序和编辑动作由父层 command 处理，本组件不修改项目对象。
  */
-import { nextTick, ref, watch } from 'vue';
+import { primaryModifier } from '../../keyboard/primaryModifier';
+import { useI18n } from 'vue-i18n';
+import { computed, nextTick, ref, watch } from 'vue';
 import type { TimelineTrackViewModel } from '../timelineEditorViewModel';
-import type { LoadoutGearSlot } from '../library/loadoutBuildViewModel';
 import OperatorSupportNotice from '../library/OperatorSupportNotice.vue';
 import { getOperatorAvatarPath } from '../../gameAssetPaths';
 import { publicAssetUrl } from '../../../utils/publicAssetUrl';
@@ -14,8 +17,13 @@ import { useInteractionSession } from '../../interaction/interactionSessionConte
 import { usePopoverInteractionBoundary } from '../../interaction/usePopoverInteractionBoundary';
 import { EaButton, EaChevronIcon, EaNumberInput, EaPopover } from '@/design-system';
 
+const { scenarioReadOnly } = useTimelineEditorAccess();
+
+const { t } = useI18n({ useScope: 'global' });
+const operatorTooltip = computed(() =>
+  t('timelineGrid.track.changeOperatorTooltip', { key: primaryModifier().label }),
+);
 const props = defineProps<{
-  readOnly?: boolean;
   track: TimelineTrackViewModel;
   name: string;
   formName?: string | null;
@@ -23,8 +31,7 @@ const props = defineProps<{
   reorderSource: boolean;
   reorderTarget: boolean;
   weaponIcon: string | null;
-  gearIcons: Readonly<Record<LoadoutGearSlot, string | null>>;
-  labels: Record<'operator' | 'weapon' | LoadoutGearSlot, string>;
+  gearIcons: Readonly<Record<TrackGearSlot, string | null>>;
   activeGearSetLabel: string;
   canMoveUp: boolean;
   canMoveDown: boolean;
@@ -46,7 +53,7 @@ const emit = defineEmits<{
   presets: [];
   adjust: [];
   weapon: [];
-  gear: [slot: LoadoutGearSlot];
+  gear: [slot: TrackGearSlot];
   updateInitialUltimateEnergy: [value: number];
 }>();
 
@@ -85,7 +92,7 @@ function selectHeader(): void {
 
 function selectName(): void {
   emit('select');
-  if (!props.readOnly && props.track.operatorSlug === null) emit('operator');
+  if (!scenarioReadOnly.value && props.track.operatorSlug === null) emit('operator');
 }
 
 function updateInitialUltimateEnergy(value: unknown): void {
@@ -103,7 +110,7 @@ function leaveReorderTarget(event: DragEvent): void {
 }
 
 function startReorder(event: DragEvent): void {
-  if (props.readOnly) {
+  if (scenarioReadOnly.value) {
     event.preventDefault();
     return;
   }
@@ -143,7 +150,7 @@ function startReorder(event: DragEvent): void {
         icon-only
         type="button"
         class="reorder-button"
-        :disabled="readOnly || !canMoveUp"
+        :disabled="scenarioReadOnly || !canMoveUp"
         :title="$t('common.moveUp')"
         :aria-label="$t('common.moveUp')"
         @click.stop="$emit('moveUp')"
@@ -152,7 +159,7 @@ function startReorder(event: DragEvent): void {
       </EaButton>
       <span
         class="drag-handle"
-        :draggable="!readOnly"
+        :draggable="!scenarioReadOnly"
         aria-hidden="true"
         @dragstart.stop="startReorder"
         @dragend.stop="$emit('reorderDragEnd')"
@@ -172,7 +179,7 @@ function startReorder(event: DragEvent): void {
         icon-only
         type="button"
         class="reorder-button"
-        :disabled="readOnly || !canMoveDown"
+        :disabled="scenarioReadOnly || !canMoveDown"
         :title="$t('common.moveDown')"
         :aria-label="$t('common.moveDown')"
         @click.stop="$emit('moveDown')"
@@ -183,10 +190,10 @@ function startReorder(event: DragEvent): void {
     <span class="identity-body">
       <EaPopover
         v-if="track.operatorSlug"
-        v-model:visible="initialGaugeEditorOpen"
+        :visible="initialGaugeEditorOpen"
         placement="bottom-start"
         trigger="click"
-        :disabled="readOnly"
+        :disabled="scenarioReadOnly"
         :show-arrow="false"
         :popper-style="{ padding: '6px 8px' }"
         popper-class="ea-compact-number-popover ea-compact-number-popover--energy"
@@ -197,12 +204,12 @@ function startReorder(event: DragEvent): void {
             size="sm"
             type="button"
             class="initial-gauge-button"
-            :disabled="readOnly"
+            :disabled="scenarioReadOnly"
             :title="`${$t('timelineGrid.track.initialGaugeShort')}: ${track.initialUltimateEnergy}/${track.maxUltimateEnergy ?? '?'}`"
             :aria-label="`${$t('timelineGrid.track.initialGaugeShort')}: ${track.initialUltimateEnergy}/${track.maxUltimateEnergy ?? '?'}`"
             :aria-expanded="initialGaugeEditorOpen"
             :data-keyboard-shortcut-scope="initialGaugeEditorOpen ? 'overlay' : undefined"
-            @click.stop
+            @click.stop="initialGaugeEditorOpen = !initialGaugeEditorOpen"
           >
             <svg viewBox="0 0 24 24" aria-hidden="true">
               <path
@@ -241,9 +248,9 @@ function startReorder(event: DragEvent): void {
           v-if="track.operatorSlug"
           type="button"
           class="avatar-shell avatar-trigger"
-          :disabled="readOnly"
-          :title="labels.operator"
-          :aria-label="labels.operator"
+          :disabled="scenarioReadOnly"
+          :title="operatorTooltip"
+          :aria-label="operatorTooltip"
           @click.stop="$emit('operator', $event)"
         >
           <OperatorAvatar
@@ -264,9 +271,9 @@ function startReorder(event: DragEvent): void {
           v-else
           type="button"
           class="avatar-shell avatar-trigger"
-          :disabled="readOnly"
-          :title="labels.operator"
-          :aria-label="labels.operator"
+          :disabled="scenarioReadOnly"
+          :title="operatorTooltip"
+          :aria-label="operatorTooltip"
           @click.stop="$emit('operator', $event)"
         >
           <span class="empty-avatar" aria-hidden="true"></span>
@@ -291,7 +298,6 @@ function startReorder(event: DragEvent): void {
           icon-only
           type="button"
           class="loadout-adjust-button"
-          :disabled="readOnly"
           :title="$t('actionLibrary.section.operatorStatusAdjust')"
           :aria-label="$t('actionLibrary.section.operatorStatusAdjust')"
           @click.stop="$emit('adjust')"
@@ -311,7 +317,7 @@ function startReorder(event: DragEvent): void {
           icon-only
           type="button"
           class="operator-presets-button"
-          :disabled="readOnly"
+          :disabled="scenarioReadOnly"
           :title="$t('operatorPresets.title')"
           :aria-label="$t('operatorPresets.title')"
           @click.stop="$emit('presets')"
@@ -344,24 +350,24 @@ function startReorder(event: DragEvent): void {
         <button
           type="button"
           class="weapon-slot"
-          :disabled="readOnly"
+          :disabled="scenarioReadOnly"
           :class="{ empty: weaponIcon === null }"
-          :title="labels.weapon"
-          :aria-label="labels.weapon"
+          :title="t('timelineGrid.track.selectWeaponTooltip')"
+          :aria-label="t('timelineGrid.track.selectWeaponTooltip')"
           @click.stop="$emit('weapon')"
         >
           <img v-if="weaponIcon" :src="weaponIcon" alt="" />
           <span v-else class="weapon-placeholder" aria-hidden="true"></span>
         </button>
         <button
-          v-for="slot in ['armor', 'gloves', 'accessory1', 'accessory2'] as const"
+          v-for="slot in TRACK_GEAR_SLOTS"
           :key="slot"
           type="button"
           class="gear-slot"
-          :disabled="readOnly"
+          :disabled="scenarioReadOnly"
           :class="{ empty: gearIcons[slot] === null }"
-          :title="labels[slot]"
-          :aria-label="labels[slot]"
+          :title="t(`timelineGrid.equipmentSlot.${slot}`)"
+          :aria-label="t(`timelineGrid.equipmentSlot.${slot}`)"
           @click.stop="$emit('gear', slot)"
         >
           <img v-if="gearIcons[slot]" :src="gearIcons[slot]!" alt="" />
@@ -435,10 +441,9 @@ function startReorder(event: DragEvent): void {
   border-radius: 4px;
   background: transparent;
   color: inherit;
-  cursor: grab;
 }
 
-.drag-handle:active {
+.drag-handle[draggable='true']:active {
   cursor: grabbing;
 }
 
@@ -447,6 +452,7 @@ function startReorder(event: DragEvent): void {
   user-select: none;
 }
 .drag-handle[draggable='true'] {
+  cursor: grab;
   -webkit-user-drag: element;
 }
 .drag-handle svg {
@@ -830,7 +836,7 @@ function startReorder(event: DragEvent): void {
 }
 
 .gear-slot:hover:not(:disabled) {
-  border-color: #2dd4bf;
+  border-color: var(--ea-gear-accent);
   background: var(--ea-keycap-skill-bg, var(--ea-fill-soft));
 }
 
@@ -889,7 +895,7 @@ function startReorder(event: DragEvent): void {
 
 .gear-slot:hover:not(:disabled) .gear-placeholder::before,
 .gear-slot:hover:not(:disabled) .gear-placeholder::after {
-  background: #2dd4bf;
+  background: var(--ea-gear-accent);
 }
 
 .weapon-slot {
@@ -902,20 +908,49 @@ function startReorder(event: DragEvent): void {
   height: 22px;
 }
 
-:global(html[data-theme='light'] .track-header .initial-gauge-button) {
-  color: #0b6e99;
+html[data-theme='light'] .track-header.is-reorder-target {
+  border-color: var(--ea-selection);
+  background: var(--ea-track-row-active);
 }
 
-:global(html[data-theme='light'] .track-header .stat-detail-button) {
-  border-color: color-mix(in srgb, var(--ea-gold) 45%, transparent);
-  background: #fff;
-  color: var(--ea-gold);
-  box-shadow: 0 1px 2px rgb(26 27 30 / 8%);
+html[data-theme='light'] .initial-gauge-button,
+html[data-theme='light'] .operator-form-badge {
+  color: var(--ea-info);
+  text-shadow: none;
 }
 
-:global(html[data-theme='light'] .track-header .stat-detail-button:hover:not(:disabled)) {
-  background: color-mix(in srgb, var(--ea-gold) 14%, #fff);
-  border-color: var(--ea-gold);
-  color: var(--ea-gold-hover);
+html[data-theme='light'] .initial-gauge-button:hover:not(:disabled),
+html[data-theme='light'] .initial-gauge-button[aria-expanded='true'] {
+  border-color: var(--ea-info);
+  background: var(--ea-select-hover-bg);
+}
+
+html[data-theme='light'] .set-bonus-hint {
+  color: var(--ea-gear-accent-fg);
+  opacity: 1;
+}
+
+html[data-theme='light'] .operator-presets-button img {
+  filter: brightness(0) opacity(0.7);
+}
+
+html[data-theme='light'] .weapon-slot.empty:not(:hover),
+html[data-theme='light'] .gear-slot.empty:not(:hover) {
+  border-color: var(--ea-border);
+  background: transparent;
+}
+
+html[data-theme='light'] .stat-detail-button,
+html[data-theme='light'] .loadout-adjust-button {
+  border-color: color-mix(in srgb, var(--ea-accent) 40%, var(--ea-border-soft));
+  background: var(--ea-workbench-panel);
+  color: var(--ea-primary-fg);
+}
+
+html[data-theme='light'] .stat-detail-button:hover:not(:disabled),
+html[data-theme='light'] .loadout-adjust-button:hover:not(:disabled) {
+  background: var(--ea-track-row-active);
+  border-color: var(--ea-accent);
+  color: var(--ea-selection);
 }
 </style>

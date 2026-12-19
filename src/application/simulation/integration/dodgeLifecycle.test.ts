@@ -1,3 +1,4 @@
+import { createTestTrack } from '../../../core/project/fixtures/track';
 import { describe, expect, it } from 'vitest';
 import { ActionGraphDefinitionRepository } from '../../../core/compiler/actionGraphDefinitionRepository';
 import { perlica } from '../../../data/operators/perlica.generated';
@@ -8,9 +9,8 @@ import type { ScenarioDocument } from '../../../core/project/schema';
 import { prepareStandardPlayerDamageScenarioRuntime } from '../runStandardPlayerDamageScenarioSimulation';
 import { createStandardPlayerDamageCombatSession } from '../standardPlayerDamageCombatSession';
 import { CombatRuntimeAssembly } from '../../../core/combat/runtime/combatRuntimeAssembly';
-import { swapTimelineTracks } from '../../../ui/timeline/interaction/timelineDocumentCommands';
-import { compileScenarioDodgeInputs } from '../../../core/compiler/compileScenarioRuntimeAssembly';
-import { createInheritedScenario } from '../../editor/scenarioInheritance';
+import { swapTimelineTracks } from '../../editor/trackCommands';
+import { compileScenarioMarkerInputs } from '../../../core/compiler/compileScenarioInputs';
 import { CombatObjectOrigins } from '../../../core/projection/combatObjectOrigins';
 import { projectDodgeMarkerEffects } from '../../../core/projection/dodgeMarkerEffects';
 import { projectDodgeMarkerDiagnostics } from '../../../core/projection/dodgeMarkerDiagnostics';
@@ -22,22 +22,7 @@ function scenario(): ScenarioDocument {
   const result = createEmptyScenario('review', '闪避审查');
   result.battle.resourceRules.initialSp = 300;
   result.battle.resourceRules.spRecoveryPerSecond = 0;
-  result.tracks[0] = {
-    id: 'op',
-    operator: {
-      operatorSlug: perlica.slug,
-      level: 90,
-      promoted: true,
-      potential: 0,
-      trustLevel: 4,
-      skillLevels: { basicAttack: 12, battleSkill: 12, comboSkill: 12, ultimate: 12 },
-      talentStates: {},
-    },
-    weapon: null,
-    gears: { armor: null, gloves: null, accessory1: null, accessory2: null },
-    initialState: { ultimateEnergy: 0 },
-    skillCasts: [],
-  };
+  result.tracks[0] = createTestTrack('op', perlica.slug);
   return result;
 }
 
@@ -66,7 +51,7 @@ function prepare(value = scenario(), live = false) {
       appliesPhysicalInflictionDamageMultiplier: false,
     }),
     options: {
-      ...(live ? { liveInputInitialFrame: 0 } : {}),
+      ...(live ? { liveInputStart: { frame: 0 } } : {}),
       index: {
         actionPrograms: new ActionGraphDefinitionRepository(),
         getCommonDefinitionSources: () => [
@@ -406,19 +391,14 @@ describe('闪避输入、恢复与连续组集成', () => {
       receiptHistory: parent.receipt.history.snapshot(),
       graph: structuredClone(parent.stateGraph),
       resources: prepared.compiled.resources,
-      enemy: prepared.compiled.enemy,
+      enemyPrograms: prepared.compiled.enemyPrograms,
       operators: prepared.compiled.operators,
       dashTiming: prepared.compiled.dashTiming,
       skillAvailabilityTags: prepared.compiled.skillAvailabilityTags,
       environment: prepared.restoredEnvironment,
-      abilityEntityChildSkillPrograms: parent.abilityEntityChildSkillPrograms,
-      combatOperationPrograms: parent.combatOperationPrograms,
+      fixedPrograms: parent.fixedPrograms,
       combatSkillPrograms: parent.combatSkillPrograms.fork(),
-      projectileCallbackPrograms: parent.projectileLifetimes.callbackPrograms,
-      timeDilation: {
-        config: prepared.compiled.timeDilation!.config,
-        programs: parent.timeDilation!.programs,
-      },
+      timeDilation: prepared.compiled.timeDilation,
     });
     for (let frame = 0; frame < 3; frame += 1) {
       parent.advanceInputFrame({});
@@ -522,23 +502,7 @@ describe('闪避输入、恢复与连续组集成', () => {
     value.markers = [...value.markers.filter(marker => marker.kind !== 'dodge'), marker('swap', 1)];
     value.tracks[1] = { ...structuredClone(value.tracks[0]!), id: 'other' };
     const swapped = swapTimelineTracks(value, 0, 1);
-    expect(compileScenarioDodgeInputs(swapped)[0]!.operatorId).toBe('op');
-  });
-
-  it('Dash 已发生且成功事实尚未到达时允许建立继承分支', () => {
-    const value = scenario();
-    value.markers = [
-      ...value.markers.filter(marker => marker.kind !== 'dodge'),
-      marker('split', 1, 5),
-    ];
-    expect(() =>
-      createInheritedScenario(value, {
-        id: 'child',
-        name: 'child',
-        frame: 3,
-        resolveSkillFrame: () => undefined,
-      }),
-    ).not.toThrow();
+    expect(compileScenarioMarkerInputs(swapped).dodges[0]!.operatorId).toBe('op');
   });
 
   it('Dash 后一帧提交普通攻击应记录输入窗口未开放', () => {
@@ -575,19 +539,14 @@ describe('闪避输入、恢复与连续组集成', () => {
       receiptHistory: parent.receipt.history.snapshot(),
       graph: structuredClone(parent.stateGraph),
       resources: p.compiled.resources,
-      enemy: p.compiled.enemy,
+      enemyPrograms: p.compiled.enemyPrograms,
       operators: p.compiled.operators,
       dashTiming: p.compiled.dashTiming,
       skillAvailabilityTags: p.compiled.skillAvailabilityTags,
       environment: p.restoredEnvironment,
-      abilityEntityChildSkillPrograms: parent.abilityEntityChildSkillPrograms,
-      combatOperationPrograms: parent.combatOperationPrograms,
+      fixedPrograms: parent.fixedPrograms,
       combatSkillPrograms: parent.combatSkillPrograms.fork(),
-      projectileCallbackPrograms: parent.projectileLifetimes.callbackPrograms,
-      timeDilation: {
-        config: p.compiled.timeDilation!.config,
-        programs: parent.timeDilation!.programs,
-      },
+      timeDilation: p.compiled.timeDilation,
     });
     for (const assembly of [parent, child]) {
       assembly.advanceInputFrame({

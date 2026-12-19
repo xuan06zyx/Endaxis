@@ -12,7 +12,8 @@ import type {
 } from '../state/foundationState';
 import type { GameplayTag } from '../tags/gameplayTags';
 import type { CombatClock } from '../time/combatClock';
-import type { AppliedDamageModifier } from './damageScale';
+import type { AttributeModifierSlot } from '../attributes/combatAttributes';
+import type { AppliedDamageModifier, DamageScaleSide, DamageScaleZone } from './damageScale';
 import type { PlayerActiveDamageResult } from './playerActiveDamage';
 
 export const HEALTH_DAMAGE_EVENTS = [
@@ -33,8 +34,8 @@ export type HealthDamageSourceEvent = Extract<
 /** 生命伤害结算中由承伤目标接收的事件。 */
 export type HealthDamageTargetEvent = Extract<HealthDamageEvent, 'beforeTakeDamage' | 'takeDamage'>;
 
-/** 生命伤害事件共享的伤害包、请求值和实际值。 */
-export interface HealthDamageEventPayload {
+/** 伤害公式结算完成时已确定的命中信息。 */
+interface HealthDamageHit {
   /** 本次主体伤害由哪个部位转移；不改变攻击来源或回执目标身份。 */
   readonly partTransferInfo?: EnemyPartTransferInfo;
   /** 当前执行技能身份；仅输出方携带，不以展示分组匹配事件。 */
@@ -47,14 +48,24 @@ export interface HealthDamageEventPayload {
   readonly tags: readonly DamageTag[];
   readonly gameplayTags?: readonly GameplayTag[];
   readonly result: PlayerActiveDamageResult;
-  /** 结算后 Take/OutputDamageContext 的实际扣血值；结算前事件尚无此值。 */
-  readonly actualDamage?: number;
-  /** 本次伤害是否派发暴击后续事件；期望模式可为 true，而显示结果仍不是一次实际暴击。 */
+  /** 期望模式可触发暴击后续事件，缺省沿用实际暴击结果。 */
   readonly triggersCriticalEffects?: boolean;
 }
 
-/** 旧版伤害详情能够直接显示、且已经由本次公式确定的冻结值。 */
-export interface HealthDamageReceiptDetail {
+export interface HealthDamageEventPayload extends HealthDamageHit {
+  /** 结算后 Take/OutputDamageContext 的实际扣血值，结算前事件尚无此值。 */
+  readonly actualDamage?: number;
+}
+
+type DamageFactorField =
+  | `attackDetailSlot:${AttributeModifierSlot}`
+  | `damageScale:${DamageScaleZone}`
+  | `damageScale:${DamageScaleZone}:${DamageScaleSide}`;
+
+/** 本次命中使用的公式输入和各乘区取值。 */
+export interface HealthDamageReceiptDetail extends Readonly<
+  Partial<Record<DamageFactorField, number>>
+> {
   readonly damageTransferMultiplier?: number;
   readonly reactionDamageKind?: 'spellBurst' | 'physicalInfliction';
   readonly hitIdentity?: string;
@@ -62,21 +73,11 @@ export interface HealthDamageReceiptDetail {
   readonly canBreakWeakness?: boolean;
   readonly breaksWeakness?: boolean;
   readonly weaknessBreakStagger?: number;
-  readonly 'damageScale:normal:attacker'?: number;
-  readonly 'damageScale:normal:defender'?: number;
   readonly attackDetailRawBase?: number;
   readonly attackDetailArmedBase?: number;
   readonly attackDetailActualBase?: number;
   readonly attackDetailMinimum?: number;
   readonly attackDetailMaximum?: number;
-  readonly 'attackDetailSlot:addition'?: number;
-  readonly 'attackDetailSlot:multiplier'?: number;
-  readonly 'attackDetailSlot:finalAddition'?: number;
-  readonly 'attackDetailSlot:finalMultiplier'?: number;
-  readonly 'attackDetailSlot:baseAddition'?: number;
-  readonly 'attackDetailSlot:baseMultiplier'?: number;
-  readonly 'attackDetailSlot:baseFinalAddition'?: number;
-  readonly 'attackDetailSlot:baseFinalMultiplier'?: number;
   /** 原生动作明确的暴击许可；缺省不代表禁止，不能用暴击率为零替代。 */
   readonly canCritical?: boolean;
   /** 执行伤害动作的真实 Buff 身份；所属实体不一定是伤害目标。 */
@@ -84,9 +85,6 @@ export interface HealthDamageReceiptDetail {
   readonly buffInstanceId?: number;
   readonly buffOwnerId?: string;
   readonly sourceActionId?: string;
-  /** 本次伤害的明确爆发分类；来自伤害标签或旧兼容执行器，不通过同帧事件推测。 */
-  readonly spellBurstType?: string;
-  readonly spellBurstEnhanceFactor?: number;
   readonly skillType?: string;
   readonly attack?: number;
   readonly attackDetailOperatorBase?: number;
@@ -139,22 +137,11 @@ export interface HealthDamageReceiptDetail {
 }
 
 /** 在正确事件边界写入一次生命伤害所需的状态和端口。 */
-export interface ExecuteHealthDamageInput {
+export interface ExecuteHealthDamageInput extends HealthDamageHit {
   readonly targetCanDie?: boolean;
-  readonly partTransferInfo?: EnemyPartTransferInfo;
   /** 原生 HP/Minus 的 PowerAttack 清理先于 BeforeTakeDamage。 */
   readonly consumeFinisherEligibility?: () => void;
   readonly producedBy?: CombatObjectRef;
-  readonly executingSkillId?: HealthDamageEventPayload['executingSkillId'];
-  readonly skillCastInfo?: CombatSkillCastInfo | null;
-  readonly sourceId: string;
-  readonly targetId: string;
-  readonly damageType: DamageType;
-  readonly tags: readonly DamageTag[];
-  readonly gameplayTags?: readonly GameplayTag[];
-  readonly result: PlayerActiveDamageResult;
-  /** 缺省沿用实际暴击结果；期望模式由伤害执行器显式给出确定性的后续效果策略。 */
-  readonly triggersCriticalEffects?: boolean;
   /** 伤害详情使用的公式冻结值；只记录已参与本次结算的标量，不在投影层重算规则。 */
   readonly detail?: HealthDamageReceiptDetail;
   readonly skillMultiplierCalculation?: ActionValueCalculation;
@@ -217,45 +204,49 @@ export function executeHealthDamage(input: ExecuteHealthDamageInput): HealthDama
     input.emitSourceEvent,
     input.targetCanDie,
     stateChange => {
-      input.receipt.record({
-        ...(input.producedBy === undefined ? {} : { producedBy: input.producedBy }),
-        frame: input.clock.frame,
-        time: input.clock.time,
-        event: 'DamageApplied',
-        ...(input.appliedDamageModifiers?.length
-          ? { appliedDamageModifiers: input.appliedDamageModifiers }
-          : {}),
-        sourceId: input.sourceId,
-        targetId: input.targetId,
-        ...(input.skillMultiplierCalculation === undefined
-          ? {}
-          : { skillMultiplierCalculation: input.skillMultiplierCalculation }),
-        data: {
-          ...(input.partTransferInfo === undefined
+      input.receipt.record(
+        {
+          ...(input.producedBy === undefined ? {} : { producedBy: input.producedBy }),
+          frame: input.clock.frame,
+          time: input.clock.time,
+          event: 'DamageApplied',
+          ...(input.tags.length ? { damageTags: input.tags } : {}),
+          ...(input.appliedDamageModifiers?.length
+            ? { appliedDamageModifiers: input.appliedDamageModifiers }
+            : {}),
+          sourceId: input.sourceId,
+          targetId: input.targetId,
+          ...(input.skillMultiplierCalculation === undefined
             ? {}
-            : {
-                transferredSourceId: input.partTransferInfo.mainBodyToPart.get(input.targetId),
-              }),
-          damageType: input.damageType,
-          value: result.value,
-          damageBeforeAbsorption: input.result.value,
-          actualDamage: stateChange.actualDamage,
-          remainingHealth: stateChange.currentHealth,
-          isCritical: result.isCritical,
-          criticalMultiplier: result.criticalMultiplier,
-          defenseMultiplier: result.defenseMultiplier,
-          resistanceMultiplier: result.resistanceMultiplier,
-          weaknessShelterMultiplier: result.weaknessShelterMultiplier,
-          runtimeExtensionMultiplier: result.runtimeExtensionMultiplier,
-          igniteMultiplier: result.igniteMultiplier,
-          physicalInflictionMultiplier: result.physicalInflictionMultiplier,
-          ...input.detail,
-          ...(spellBurstType === undefined ? {} : { spellBurstType }),
-          ...(input.stepKey === undefined ? {} : { stepKey: input.stepKey }),
-          ...(input.castId === undefined ? {} : { castId: input.castId }),
-          ...(input.hitId === undefined ? {} : { hitId: input.hitId }),
+            : { skillMultiplierCalculation: input.skillMultiplierCalculation }),
+          data: {
+            ...(input.partTransferInfo === undefined
+              ? {}
+              : {
+                  transferredSourceId: input.partTransferInfo.mainBodyToPart.get(input.targetId),
+                }),
+            damageType: input.damageType,
+            value: result.value,
+            damageBeforeAbsorption: input.result.value,
+            actualDamage: stateChange.actualDamage,
+            remainingHealth: stateChange.currentHealth,
+            isCritical: result.isCritical,
+            criticalMultiplier: result.criticalMultiplier,
+            defenseMultiplier: result.defenseMultiplier,
+            resistanceMultiplier: result.resistanceMultiplier,
+            weaknessShelterMultiplier: result.weaknessShelterMultiplier,
+            runtimeExtensionMultiplier: result.runtimeExtensionMultiplier,
+            igniteMultiplier: result.igniteMultiplier,
+            physicalInflictionMultiplier: result.physicalInflictionMultiplier,
+            ...input.detail,
+            ...(spellBurstType === undefined ? {} : { spellBurstType }),
+            ...(input.stepKey === undefined ? {} : { stepKey: input.stepKey }),
+            ...(input.castId === undefined ? {} : { castId: input.castId }),
+            ...(input.hitId === undefined ? {} : { hitId: input.hitId }),
+          },
         },
-      });
+        'take',
+      );
     },
   );
 

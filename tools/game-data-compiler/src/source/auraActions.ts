@@ -5,6 +5,7 @@ import {
 import {
   requireArray,
   requireBoolean,
+  requireActionRecord,
   requireExactFields,
   requireInteger,
   requireNonEmptyString,
@@ -47,7 +48,7 @@ export interface GlobalPartyAuraActionSource<TLeaf> {
   readonly maxInfluenceCountPerTarget?: number;
   readonly debugName: string;
   readonly fixedWhenStart: boolean;
-  readonly target: 'party' | 'partyExceptOwner' | 'enemy';
+  readonly target: 'party' | 'partyExceptOwner' | 'mainCharacter' | 'enemy';
   readonly buffSource: 'ActionOwner' | 'ActionSource';
   readonly inheritSourceSkillCastInfo: boolean;
   readonly buffs: readonly GlobalPartyAuraBuffInputSource[];
@@ -89,12 +90,7 @@ export interface DirectRangedAuraActionSource<TLeaf> {
   readonly actionOnEnter: NativeSequenceSource<TLeaf>;
 }
 
-const ACTION_FIELDS = new Set([
-  '$type',
-  'isEnable',
-  'priorityLevel',
-  'priorityOffset',
-  'serverActionIndex',
+const ACTION_FIELDS = [
   'auraDebugName',
   'auraType',
   'auraRoot',
@@ -114,7 +110,7 @@ const ACTION_FIELDS = new Set([
   'inheritSourceSkillCastId',
   'actionInAura',
   'actionWhenExitAura',
-]);
+];
 
 const INFLUENCE_FILTER_FIELDS = [
   'filterFactionSource',
@@ -130,13 +126,13 @@ const INFLUENCE_FILTER_FIELDS = [
 function parseAuraRecord(value: unknown, path: string): Record<string, unknown> {
   const action = requireRecord(value, path);
   const hasInfluenceFilters = INFLUENCE_FILTER_FIELDS.some(field => field in action);
-  requireExactFields(
+  requireActionRecord(
     action,
-    new Set([
+    [
       ...ACTION_FIELDS,
       ...('m_auraTypeWarning' in action ? ['m_auraTypeWarning'] : []),
       ...(hasInfluenceFilters ? INFLUENCE_FILTER_FIELDS : []),
-    ]),
+    ],
     path,
   );
   if (hasInfluenceFilters) {
@@ -269,7 +265,8 @@ export function parseDirectRangedAuraActionSource<TLeaf>(
         (filter.targetFactionType === 'Good' || filter.targetFactionType === 'Bad')))
   ) {
     requireExpected(action.targetObjectType, 0, `${path}.targetObjectType`);
-    const target = autoEnemyTarget || filter.targetFactionType === 'Bad' ? 'enemy' : 'party';
+    let target: GlobalPartyAuraActionSource<TLeaf>['target'] =
+      autoEnemyTarget || filter.targetFactionType === 'Bad' ? 'enemy' : 'party';
     let includesAlliedNonCharacters = false;
     if (autoEnemyTarget) {
       parseGlobalFilter(filter, `${path}.targetFilter`, 'Anti');
@@ -279,6 +276,9 @@ export function parseDirectRangedAuraActionSource<TLeaf>(
     } else if (target === 'party') {
       if (filter.filterObjectType === false) {
         parseFixedGoodAllFilter(filter, `${path}.targetFilter`);
+        // TargetFilter.Filter 按 FormationManager.GetCharacterBySlotIndex 筛选干员。
+        // 槽 0 返回当前主控，切换主控后重新查询，不能固定取编队首位。
+        if (filter.filterSlot) target = 'mainCharacter';
         includesAlliedNonCharacters = true;
       } else {
         parseFixedGoodCharacterFilter(filter, `${path}.targetFilter`, new Set(['Character']));
@@ -313,7 +313,7 @@ export function parseDirectRangedAuraActionSource<TLeaf>(
       debugName: requireString(action.auraDebugName, `${path}.auraDebugName`),
       fixedWhenStart,
       ...influenceLimit,
-      target: target === 'enemy' ? 'enemy' : excludeOwner ? 'partyExceptOwner' : 'party',
+      target: target === 'party' && excludeOwner ? 'partyExceptOwner' : target,
       buffSource,
       inheritSourceSkillCastInfo,
       buffs,
@@ -458,7 +458,7 @@ function parseFixedGoodAllFilter(filter: Record<string, unknown>, path: string):
     'All',
     `${path}.objectType`,
   );
-  requireExpected(filter.filterSlot, false, `${path}.filterSlot`);
+  requireBoolean(filter.filterSlot, `${path}.filterSlot`);
   requireExpected(filter.slotIndex, 0, `${path}.slotIndex`);
   requireExpected(filter.filterGameplayTag, false, `${path}.filterGameplayTag`);
   const query = parseTagQuerySource(filter.tagQuery, `${path}.tagQuery`);

@@ -4,7 +4,7 @@ import {
   prepareRecordedInputInference,
 } from '../../application/editor/recordedInputScenarioEditing';
 import type { ProjectEditorSession } from '../../application/editor/projectEditorSession';
-import type { AdaptiveTimelineSimulationService } from '../../application/simulation/adaptiveTimelineSimulationService';
+import type { WorkerScenarioSimulationService } from '../../application/simulation/workerScenarioSimulationService';
 import type { BattleInputRecording } from '../../core/input-recording/battleInputRecording';
 import type { RecordedButtonPress } from '../../core/input-recording/recordedButtonPresses';
 import type { ScenarioDocument } from '../../core/project/schema';
@@ -13,9 +13,9 @@ import { readRecordedButtonPresses } from './projectFileSession';
 export function useTimelineRecordingReplay(options: {
   project: ProjectEditorSession;
   scenario: Ref<ScenarioDocument>;
-  service: Pick<AdaptiveTimelineSimulationService, 'inferRecordedActions'>;
+  service: Pick<WorkerScenarioSimulationService, 'inferRecordedActions'>;
   castFrames: () => ReadonlyMap<string, number>;
-  authoring: Parameters<typeof applyRecordedInputInference>[2];
+  createAuthoring: () => Parameters<typeof applyRecordedInputInference>[2];
   changed: () => void;
   failed: (message: string) => void;
   finished: (count: number) => void;
@@ -50,6 +50,7 @@ export function useTimelineRecordingReplay(options: {
   onScopeDispose(() => request?.abort());
 
   async function infer(recording: BattleInputRecording, offsetFrames: number, fromFrame: number) {
+    if (options.project.isScenarioReadOnly(options.scenario.value.id)) return false;
     request?.abort();
     const controller = new AbortController();
     request = controller;
@@ -74,12 +75,16 @@ export function useTimelineRecordingReplay(options: {
         options.changed();
         return false;
       }
-      const next = applyRecordedInputInference(prepared, result, options.authoring);
-      // 明确重新推演会替换所选区间的全部战斗输入，包括锁定的块。继承边界由 prepare 校验。
-      options.project.commitScenarioReplacement('replayRecordedInput', project => ({
-        ...project,
-        scenarios: project.scenarios.map(s => (s.id === document.id ? next : s)),
-      }));
+      const next = applyRecordedInputInference(prepared, result, options.createAuthoring());
+      // 明确重新推演会替换所选区间的全部战斗输入，包括锁定的块。
+      const committed = options.project.commitScenarioReplacement(
+        'replayRecordedInput',
+        project => ({
+          ...project,
+          scenarios: project.scenarios.map(s => (s.id === document.id ? next : s)),
+        }),
+      );
+      if (!committed) return false;
       options.finished(result.skills.length + result.dodges.length + result.controlSwitches.length);
       return true;
     } catch (error) {

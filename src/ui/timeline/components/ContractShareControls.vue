@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { useTimelineEditorAccess } from '@/ui/timeline/timelineEditorAccess';
 import { computed, ref } from 'vue';
 import { ElMessage } from 'element-plus';
 import { useI18n } from 'vue-i18n';
@@ -9,15 +10,18 @@ import {
 } from '../../../data/contingencyContract/contingencyContractCatalog';
 import { contingencyContractShareLayouts } from '../../../data/contingencyContract/shareLayouts.generated';
 import {
+  checkContractSelection,
   decodeContractShareCode,
   encodeContractShareCode,
   replaceContractSeasonSelection,
 } from '../../../data/contingencyContract/shareCode';
 
+const { scenarioReadOnly } = useTimelineEditorAccess();
+
 const props = defineProps<{
   season: number;
+  score: number;
   selectedTagIds: readonly number[];
-  readOnly?: boolean;
 }>();
 const emit = defineEmits<{
   import: [tagIds: readonly number[], resetParameterTagIds: readonly number[]];
@@ -39,21 +43,19 @@ const ids = computed(() => new Set(tags.value.map(tag => tag.tagId)));
 const decoded = computed(() =>
   layout.value ? decodeContractShareCode(layout.value, tags.value, input.value) : undefined,
 );
+const current = computed(() =>
+  checkContractSelection(
+    tags.value,
+    props.selectedTagIds.filter(id => ids.value.has(id)),
+  ),
+);
 const shareCode = computed(() =>
-  layout.value
-    ? encodeContractShareCode(
-        layout.value,
-        props.selectedTagIds.filter(id => ids.value.has(id)),
-      )
+  layout.value && current.value.ok
+    ? encodeContractShareCode(layout.value, current.value.tagIds)
     : '',
 );
-const score = computed(() =>
-  tags.value
-    .filter(tag => props.selectedTagIds.includes(tag.tagId))
-    .reduce((sum, tag) => sum + tag.score, 0),
-);
 async function copy(): Promise<void> {
-  if (!layout.value || copyPending.value) return;
+  if (!shareCode.value || copyPending.value) return;
   copyPending.value = true;
   try {
     await navigator.clipboard.writeText(`<${shareCode.value}>`);
@@ -65,7 +67,7 @@ async function copy(): Promise<void> {
   }
 }
 function importCode(): void {
-  if (props.readOnly || !decoded.value?.ok) return;
+  if (scenarioReadOnly.value || !decoded.value?.ok) return;
   emit(
     'import',
     replaceContractSeasonSelection(props.selectedTagIds, ids.value, decoded.value.tagIds),
@@ -97,13 +99,16 @@ function importCode(): void {
             <strong>{{ score }}</strong
             ><span>{{ t('contingencyContract.share.total') }}</span>
           </div>
-          <div class="cc-share-row">
+          <p v-if="!current.ok" class="cc-share-error" role="alert">
+            {{ t(`contingencyContract.share.generationErrors.${current.error}`) }}
+          </p>
+          <div v-else class="cc-share-row">
             <EaInput
               :model-value="shareCode"
               readonly
               :aria-label="t('contingencyContract.share.generate')"
             />
-            <EaButton :disabled="!layout || copyPending" @click="copy">{{
+            <EaButton :disabled="!shareCode || copyPending" @click="copy">{{
               t('contingencyContract.share.copy')
             }}</EaButton>
           </div>
@@ -114,15 +119,18 @@ function importCode(): void {
           <div class="cc-share-row">
             <EaInput
               v-model="input"
-              :disabled="readOnly"
+              :disabled="scenarioReadOnly"
               :placeholder="t('contingencyContract.share.placeholder')"
               :aria-label="t('contingencyContract.share.placeholder')"
               @update:model-value="feedback = ''"
               @keyup.enter="importCode"
             />
-            <EaButton variant="primary" :disabled="readOnly || !decoded?.ok" @click="importCode">{{
-              t('contingencyContract.share.import')
-            }}</EaButton>
+            <EaButton
+              variant="primary"
+              :disabled="scenarioReadOnly || !decoded?.ok"
+              @click="importCode"
+              >{{ t('contingencyContract.share.import') }}</EaButton
+            >
           </div>
           <p v-if="input && decoded && !decoded.ok" class="cc-share-error" role="alert">
             {{ t(`contingencyContract.share.errors.${decoded.error}`) }}

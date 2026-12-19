@@ -1,19 +1,16 @@
-import { numericPassiveUiChanges, passiveBuffCounterValue } from './operatorPassiveUiTimelineViz';
-import type {
-  NumericPassiveUiDefinition,
-  LiinoPassiveUiDefinition,
-  TyphoeaPassiveUiDefinition,
-  AbilityEntityCountPassiveUiDefinition,
-} from '../../../packages/game-data-contract/src/operators';
-import { projectAbilityEntityCountStatus } from './abilityEntityCountStatus';
-import type { AbilityEntityTargetRef } from '../game-data/logicalAbilityEntity';
+import {
+  projectOperatorPassiveUi,
+  type CombatHudPassiveUiSnapshot,
+  type OperatorPassiveUiSource,
+} from './operatorPassiveUi';
+import { booleanData, stringData } from './receiptFields';
 /**
  * 把已经完成的战斗投影采样为某一帧的 HUD 快照。
  *
  * 本模块不读取运行时对象，也不重算战斗结果。曲线提供数值，回执提供离散状态；
  * 同帧事实严格按 sequence 顺序处理。
  */
-import type { CombatReceiptEntry, CombatReceiptValue } from '../combat/receipt/combatReceipt';
+import type { CombatReceiptEntry } from '../combat/receipt/combatReceipt';
 import type { EnemyHealthCurve } from './enemyHealthCurves';
 import { poiseMaximumAt, type PoiseCurve } from './poiseCurves';
 import type { CombatResourceCurves, OperatorUltimateEnergyCurve } from './resourceCurves';
@@ -26,7 +23,6 @@ import {
   projectSkillCooldownTimelineViz,
   type SkillCooldownTimelineSegment,
 } from './skillCooldownTimelineViz';
-import type { OperatorPassiveUiDefinition } from '../game-data/operatorDefinition';
 
 export interface CombatHudGaugeSnapshot {
   readonly current: number | null;
@@ -52,35 +48,6 @@ export interface OperatorCombatHudSnapshot {
   readonly passiveUi: CombatHudPassiveUiSnapshot | null;
 }
 
-export type CombatHudPassiveUiSnapshot =
-  | (AbilityEntityCountPassiveUiDefinition & {
-      readonly entities: readonly AbilityEntityTargetRef[];
-    })
-  | {
-      readonly kind: 'numeric';
-      readonly appearance: NumericPassiveUiDefinition['appearance'];
-      readonly value: number;
-      readonly maximum: number;
-      readonly active: boolean;
-      readonly points?: number;
-    }
-  | {
-      readonly kind: 'buffProgress';
-      readonly appearance: LiinoPassiveUiDefinition['appearance'];
-      readonly mode: 'normal' | 'ultimate';
-      readonly buffId: string;
-      readonly instanceId: number;
-    }
-  | {
-      readonly kind: 'buffCounters';
-      readonly appearance: TyphoeaPassiveUiDefinition['appearance'];
-      readonly reserveArrows: number;
-      readonly battleArrows: number;
-      readonly points: number;
-      readonly maximumArrows: number;
-      readonly maximumPoints: number;
-    };
-
 export interface CombatHudSkillSlotSnapshot {
   readonly skillSlotKey: string;
   readonly currentSkillKey: string;
@@ -91,11 +58,6 @@ export interface CombatHudOperatorSkillSlotsInitial {
   readonly slots: readonly CombatHudSkillSlotSnapshot[];
 }
 
-export interface CombatHudOperatorPassiveUiInitial {
-  readonly operatorId: string;
-  readonly definition: OperatorPassiveUiDefinition;
-}
-
 export interface CombatHudSnapshot {
   readonly frame: number;
   readonly sp: CombatHudGaugeSnapshot;
@@ -103,19 +65,22 @@ export interface CombatHudSnapshot {
   readonly operators: readonly OperatorCombatHudSnapshot[];
 }
 
-export interface CombatHudSnapshotInput {
+interface EnemyCombatHudInput {
   readonly enemyTargetId: string;
   readonly frame: number;
   readonly endFrame: number;
   readonly enemyHealthCurve: EnemyHealthCurve;
   readonly poiseCurve: PoiseCurve;
-  readonly resourceCurves: CombatResourceCurves;
   readonly receiptEntries: readonly CombatReceiptEntry[];
-  readonly operatorSkillSlots?: readonly CombatHudOperatorSkillSlotsInitial[];
-  readonly operatorPassiveUis?: readonly CombatHudOperatorPassiveUiInitial[];
 }
 
-function gauge(
+export interface CombatHudSnapshotInput extends EnemyCombatHudInput {
+  readonly resourceCurves: CombatResourceCurves;
+  readonly operatorSkillSlots?: readonly CombatHudOperatorSkillSlotsInitial[];
+  readonly operatorPassiveUis?: readonly OperatorPassiveUiSource[];
+}
+
+export function sampleCombatGauge(
   points: Parameters<typeof sampleStepCurve>[0],
   maximum: number,
   frame: number,
@@ -128,38 +93,16 @@ function gauge(
   };
 }
 
-function booleanData(
-  data: Readonly<Record<string, CombatReceiptValue>> | undefined,
-  key: string,
-): boolean | undefined {
-  const value = data?.[key];
-  return typeof value === 'boolean' ? value : undefined;
-}
-
-function stringData(
-  data: Readonly<Record<string, CombatReceiptValue>> | undefined,
-  key: string,
-): string | undefined {
-  const value = data?.[key];
-  return typeof value === 'string' && value.length > 0 ? value : undefined;
-}
-
-function numberData(
-  data: Readonly<Record<string, CombatReceiptValue>> | undefined,
-  key: string,
-): number | undefined {
-  const value = data?.[key];
-  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
-}
-
-function enemyPoiseState(
-  entries: readonly CombatReceiptEntry[],
-  frame: number,
-): EnemyPoiseHudState {
+function enemyPoiseState({
+  receiptEntries,
+  frame,
+  enemyTargetId,
+}: EnemyCombatHudInput): EnemyPoiseHudState {
   let recovering = false;
   let brokenTag = false;
-  for (const entry of entries) {
+  for (const entry of receiptEntries) {
     if (entry.frame > frame) break;
+    if (entry.targetId !== enemyTargetId) continue;
     if (entry.event === 'PoiseApplied') {
       if (booleanData(entry.data, 'brokePoise') === true) recovering = true;
       brokenTag = booleanData(entry.data, 'hasPoiseBrokenTag') ?? brokenTag;
@@ -272,7 +215,7 @@ function operatorSnapshot(
   const active = activeSkills.get(curve.operatorId);
   return {
     operatorId: curve.operatorId,
-    ultimateEnergy: gauge(curve.points, curve.maxValue, frame),
+    ultimateEnergy: sampleCombatGauge(curve.points, curve.maxValue, frame),
     activeSkillId: active?.skillId ?? null,
     activeCastId: active?.castId ?? null,
     skillSlots: skillSlots.get(curve.operatorId) ?? [],
@@ -291,114 +234,30 @@ function operatorSnapshot(
   };
 }
 
-function passiveUiSnapshotsAtFrame(
-  entries: readonly CombatReceiptEntry[],
-  frame: number,
-  definitions: readonly CombatHudOperatorPassiveUiInitial[],
-): ReadonlyMap<string, CombatHudPassiveUiSnapshot> {
-  const result = new Map<string, CombatHudPassiveUiSnapshot>();
-  for (const { operatorId, definition } of definitions) {
-    if (definition.kind === 'abilityEntityCount') {
-      result.set(operatorId, {
-        ...definition,
-        entities: projectAbilityEntityCountStatus(
-          entries,
-          frame,
-          operatorId,
-          definition.abilityEntityId,
-        ).entities,
-      });
-      continue;
-    }
-    if (definition.kind === 'numeric') {
-      let value = 0;
-      let points = 0;
-      for (const state of numericPassiveUiChanges(entries, frame, operatorId, definition)) {
-        value = state.value;
-        points = state.points;
-      }
-      result.set(operatorId, {
-        kind: 'numeric',
-        appearance: definition.appearance,
-        value,
-        ...(definition.secondaryBuffId ? { points } : {}),
-        maximum: definition.maximum,
-        active: definition.activeAt !== undefined && value >= definition.activeAt,
-      });
-      continue;
-    }
-    if (definition.kind === 'buffCounters') {
-      const counts = new Map<string, number>([
-        [definition.reserveArrowBuffId, 0],
-        [definition.battleArrowBuffId, 0],
-        [definition.pointBuffId, 0],
-      ]);
-      for (const entry of entries) {
-        if (entry.frame > frame || entry.targetId !== operatorId) continue;
-        const buffId = stringData(entry.data, 'buffId');
-        if (buffId === undefined || !counts.has(buffId)) continue;
-        const maximum =
-          buffId === definition.pointBuffId ? definition.maximumPoints : definition.maximumArrows;
-        const count = passiveBuffCounterValue(entry, maximum);
-        if (count !== undefined) counts.set(buffId, count);
-      }
-      result.set(operatorId, {
-        kind: 'buffCounters',
-        appearance: definition.appearance,
-        reserveArrows: counts.get(definition.reserveArrowBuffId) ?? 0,
-        battleArrows: counts.get(definition.battleArrowBuffId) ?? 0,
-        points: counts.get(definition.pointBuffId) ?? 0,
-        maximumArrows: definition.maximumArrows,
-        maximumPoints: definition.maximumPoints,
-      });
-      continue;
-    }
-    let pointer: {
-      readonly mode: 'normal' | 'ultimate';
-      readonly buffId: string;
-      readonly instanceId: number;
-    } | null = null;
-    for (const entry of entries) {
-      if (entry.frame > frame || entry.targetId !== operatorId) continue;
-      const buffId = stringData(entry.data, 'buffId');
-      const instanceId = numberData(entry.data, 'instanceId');
-      if (buffId === undefined) continue;
-      const mode =
-        buffId === definition.normalBuffId
-          ? ('normal' as const)
-          : buffId === definition.ultimateBuffId
-            ? ('ultimate' as const)
-            : null;
-      if (mode === null || instanceId === undefined) continue;
-      if (entry.event === 'BuffApplied') pointer = { mode, buffId, instanceId };
-      else if (
-        (entry.event === 'BuffFinished' || entry.event === 'BuffReleased') &&
-        pointer?.buffId === buffId &&
-        pointer.instanceId === instanceId
-      )
-        pointer = null;
-    }
-    if (pointer === null) continue;
-    const activePointer = pointer;
-    result.set(operatorId, {
-      kind: 'buffProgress',
-      appearance: definition.appearance,
-      mode: activePointer.mode,
-      buffId: activePointer.buffId,
-      instanceId: activePointer.instanceId,
-    });
-  }
-  return result;
-}
-
-/** 在现实时间轴帧上采样一次只读 HUD 快照。 */
-export function projectCombatHudSnapshot(input: CombatHudSnapshotInput): CombatHudSnapshot {
+/** 敌人监控只需要目标的生命与失衡，无需重建全队技能槽和被动状态。 */
+export function projectEnemyCombatHudSnapshot(input: EnemyCombatHudInput): EnemyCombatHudSnapshot {
   if (!Number.isInteger(input.frame)) {
     throw new RangeError('HUD snapshot frame must be an integer');
   }
   if (!Number.isInteger(input.endFrame) || input.endFrame < input.frame) {
     throw new RangeError('HUD snapshot endFrame must be an integer not before frame');
   }
+  const { enemyHealthCurve, poiseCurve, frame } = input;
+  return {
+    health: sampleCombatGauge(enemyHealthCurve.points, enemyHealthCurve.maxValue, frame),
+    poise:
+      poiseCurve.maxValue <= 0
+        ? null
+        : {
+            ...sampleCombatGauge(poiseCurve.points, poiseMaximumAt(poiseCurve, frame), frame),
+            state: enemyPoiseState(input),
+          },
+  };
+}
+
+/** 在现实时间轴帧上采样一次只读 HUD 快照。 */
+export function projectCombatHudSnapshot(input: CombatHudSnapshotInput): CombatHudSnapshot {
+  const enemy = projectEnemyCombatHudSnapshot(input);
   const activeSkills = activeSkillsAtFrame(input.receiptEntries, input.frame);
   const skillSlots = skillSlotsAtFrame(
     input.receiptEntries,
@@ -407,31 +266,19 @@ export function projectCombatHudSnapshot(input: CombatHudSnapshotInput): CombatH
   );
   const cooldowns = projectSkillCooldownTimelineViz(input.receiptEntries, input.endFrame);
   const comboWindows = projectComboWindowTimelineViz(input.receiptEntries, input.endFrame);
-  const passiveUis = passiveUiSnapshotsAtFrame(
-    input.receiptEntries,
-    input.frame,
-    input.operatorPassiveUis ?? [],
-  );
+  const passiveUis = new Map<string, CombatHudPassiveUiSnapshot>();
+  for (const source of input.operatorPassiveUis ?? []) {
+    const state = projectOperatorPassiveUi(input.receiptEntries, input.frame, source);
+    if (state) passiveUis.set(source.operatorId, state);
+  }
   return {
     frame: input.frame,
-    sp: gauge(input.resourceCurves.sp.points, input.resourceCurves.sp.maxValue, input.frame),
-    enemy: {
-      health: gauge(input.enemyHealthCurve.points, input.enemyHealthCurve.maxValue, input.frame),
-      poise:
-        input.poiseCurve.maxValue <= 0
-          ? null
-          : {
-              ...gauge(
-                input.poiseCurve.points,
-                poiseMaximumAt(input.poiseCurve, input.frame),
-                input.frame,
-              ),
-              state: enemyPoiseState(
-                input.receiptEntries.filter(entry => entry.targetId === input.enemyTargetId),
-                input.frame,
-              ),
-            },
-    },
+    sp: sampleCombatGauge(
+      input.resourceCurves.sp.points,
+      input.resourceCurves.sp.maxValue,
+      input.frame,
+    ),
+    enemy,
     operators: input.resourceCurves.ultimateEnergy.map(curve =>
       operatorSnapshot(
         curve,

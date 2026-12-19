@@ -2,11 +2,11 @@
  * 技能与 Buff 等 Ability 监听者共享的同步事件边界。
  * 注册动作使用整数优先级；同优先级按原生双缓冲优先队列保持注册顺序。
  */
-import type { AbilityEventSubscriptionReference } from '../state/foundationState';
 import {
   createAbilityEventState,
   type AbilityEventPhase,
   type AbilityEventState,
+  type AbilityEventSubscriptionReference,
 } from '../state/foundationState';
 import {
   dispatchAbilityEvent,
@@ -47,6 +47,7 @@ export type AbilityEventHandler<
  * 原生 EventListenerAction 会在结束或中断时释放对应句柄；调用方也必须在所属作用域结束时释放。
  */
 export interface AbilityEventRegistration {
+  readonly subscriptions?: readonly AbilityEventSubscriptionReference[];
   dispose(): void;
 }
 
@@ -64,7 +65,13 @@ export class AbilityEventDispatcher<
   Payloads extends Record<Event, unknown> = Record<Event, unknown>,
 > {
   hasListeners(event: Event): boolean {
-    return Object.values(this.#state.phases).some(phase => (phase.get(event)?.length ?? 0) > 0);
+    const phases = this.#state.phases;
+    return (
+      phases.callback.has(event) ||
+      phases.action.has(event) ||
+      phases.skill.has(event) ||
+      phases.combo.has(event)
+    );
   }
   readonly #state: AbilityEventState<Event>;
   readonly #handlers = new Map<number, AbilityEventHandler<Event, Payloads>>();
@@ -83,7 +90,7 @@ export class AbilityEventDispatcher<
     event: Name,
     callback: AbilityEventHandler<Name, Payloads>,
   ): TrackedAbilityEventRegistration {
-    return this.#register(event, 'callback', callback as AbilityEventHandler<Event, Payloads>);
+    return this.subscribe({ event, phase: 'callback' }, callback);
   }
 
   registerAction<Name extends Event>(
@@ -91,12 +98,7 @@ export class AbilityEventDispatcher<
     priority: number,
     execute: AbilityEventHandler<Name, Payloads>,
   ): TrackedAbilityEventRegistration {
-    return this.#register(
-      event,
-      'action',
-      execute as AbilityEventHandler<Event, Payloads>,
-      priority,
-    );
+    return this.subscribe({ event, phase: 'action', priority }, execute);
   }
 
   /** 持续监听器也进入同一次分发的原生阶段，不另开一轮事件循环。 */
@@ -105,36 +107,43 @@ export class AbilityEventDispatcher<
     phase: 'skill' | 'combo',
     callback: AbilityEventHandler<Name, Payloads>,
   ): TrackedAbilityEventRegistration {
-    return this.#register(event, phase, callback as AbilityEventHandler<Event, Payloads>);
+    return this.subscribe({ event, phase }, callback);
   }
 
   dispatch(
     context: AbilityEventFromMap<Event, Payloads>,
-    skillListeners: readonly AbilityEventListener<Event, Payloads>[],
+    skillListeners?: readonly AbilityEventListener<Event, Payloads>[],
     comboListener?: AbilityEventListener<Event, Payloads>,
   ): void {
-    dispatchAbilityEvent(this.#state, context.event, {
-      resolveHandler: id => {
-        const handle = this.#handlers.get(id);
-        if (handle === undefined) throw new Error(`ability event handler ${id} is not bound`);
-        return () => handle(context);
-      },
-      dispatchSkills: () => {
-        for (const listener of skillListeners.slice()) listener.onAbilityEvent(context);
-      },
-      dispatchCombo: () => comboListener?.onAbilityEvent(context),
-    });
+    dispatchAbilityEvent(this.#state, context, this.#resolveHandler, skillListeners, comboListener);
   }
 
-  #register(
-    event: Event,
-    phase: AbilityEventPhase,
-    handler: AbilityEventHandler<Event, Payloads>,
-    priority = 0,
+  readonly #resolveHandler = (id: number) => {
+    const handler = this.#handlers.get(id);
+    if (handler === undefined) throw new Error(`ability event handler ${id} is not bound`);
+    return handler;
+  };
+
+  /** 新订阅分配编号，已有订阅按事件、阶段和所属目录校验后原位绑定。 */
+  subscribe<Name extends Event>(
+    {
+      event,
+      phase,
+      priority = 0,
+    }: { readonly event: Name; readonly phase: AbilityEventPhase; readonly priority?: number },
+    handler: AbilityEventHandler<Name, Payloads>,
+    saved?: AbilityEventSubscriptionReference,
   ): TrackedAbilityEventRegistration {
+    if (saved) {
+      if (saved.phase !== phase)
+        throw new Error(
+          `saved event subscription phase '${saved.phase}' does not match '${phase}'`,
+        );
+      return this.bindSubscriptionFor(event, saved, handler);
+    }
     const handlerId = this.#state.nextRegistrationId;
     const id = registerAbilityEvent(this.#state, event, phase, handlerId, priority);
-    return this.bindSubscription({ state: this.#state, event, phase, id }, handler);
+    return this.bindSubscriptionFor(event, { state: this.#state, event, phase, id }, handler);
   }
 
   /**

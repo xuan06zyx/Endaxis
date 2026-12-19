@@ -1,3 +1,4 @@
+import { defineActionParser } from './actionParser.ts';
 import {
   parseBlackboardAssignmentsSource,
   type BlackboardAssignmentSource,
@@ -5,14 +6,13 @@ import {
 import {
   requireArray,
   requireBoolean,
+  requireActionRecord,
   requireExactFields,
   requireNonEmptyString,
   requireRecord,
 } from './primitives.ts';
 import { parseScalarSource, type BlackboardLevelValues, type ScalarSource } from './scalar.ts';
 import { parseTargetReferenceSource, type TargetReferenceSource } from './target.ts';
-
-const META = ['$type', 'isEnable', 'priorityLevel', 'priorityOffset', 'serverActionIndex'];
 
 export interface GlobalBuffApplicationEntrySource {
   readonly globalBuffId: string;
@@ -51,30 +51,20 @@ export type GlobalBuffActionSource =
  * 纯界面动作删除。公共 GlobalBuff 的 ID 来自游戏代码中的 BuffConst，原始载荷只保存
  * 来源、持续时间和创建次数。
  */
-export function parseComboGlobalBuffActionSource(
-  value: unknown,
-  path: string,
-  inheritedBlackboard: BlackboardLevelValues,
-): GlobalBuffActionSource {
-  const action = requireRecord(value, path);
-  requireExactFields(action, new Set([...META, 'source', 'duration', 'count']), path);
-  return {
-    kind: 'createComboGlobalBuff',
-    source: parseTargetReferenceSource(action.source, `${path}.source`),
-    duration: parseScalarSource(action.duration, `${path}.duration`, inheritedBlackboard),
-    count: parseScalarSource(action.count, `${path}.count`, inheritedBlackboard),
-  };
-}
+export const parseComboGlobalBuffActionSource = defineActionParser('createComboGlobalBuff', {
+  source: parseTargetReferenceSource,
+  duration: parseScalarSource,
+  count: parseScalarSource,
+});
 
 export function parseCreateGlobalBuffActionSource(
   value: unknown,
   path: string,
   inheritedBlackboard: BlackboardLevelValues,
 ): GlobalBuffActionSource {
-  const action = requireRecord(value, path);
-  requireExactFields(
-    action,
-    new Set([...META, 'globalBuffs', 'count', 'globalBuffSource', 'autoFinishByAction']),
+  const action = requireActionRecord(
+    value,
+    ['globalBuffs', 'count', 'globalBuffSource', 'autoFinishByAction'],
     path,
   );
   return {
@@ -114,17 +104,9 @@ export function parseFinishGlobalBuffActionSource(
   path: string,
   inheritedBlackboard: BlackboardLevelValues,
 ): GlobalBuffActionSource {
-  const action = requireRecord(value, path);
-  requireExactFields(
-    action,
-    new Set([
-      ...META,
-      'finishParent',
-      'globalBuffIds',
-      'finishAll',
-      'finishCount',
-      'isFinishedEarly',
-    ]),
+  const action = requireActionRecord(
+    value,
+    ['finishParent', 'globalBuffIds', 'finishAll', 'finishCount', 'isFinishedEarly'],
     path,
   );
   return {

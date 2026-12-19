@@ -1,10 +1,24 @@
 import { projectAbilityEntityCountStatus } from '../../../core/projection/abilityEntityCountStatus';
 import { operatorOwner, markersOfKind } from '../../../core/project/scenarioMarkers';
 import { expect, it } from 'vitest';
-import { availablePickups } from '../../../core/projection/availablePickups';
+import type { CombatReceiptEntry } from '../../../core/combat/receipt/combatReceipt';
 import { gameDataRepository } from '../../../data/gameDataRepository';
 import { createTimelineSampleScenario } from '../../../ui/timeline/timelineSampleScenario';
+import { createEditorSimulationService } from '../editorSimulationService';
 import { createScenarioSimulationService } from '../createScenarioSimulationService';
+
+function availablePickups(entries: Iterable<CombatReceiptEntry>, frame: number) {
+  const active = new Map<string, { group: string; pickupFrame: number }>();
+  for (const entry of entries) {
+    if (entry.frame > frame) break;
+    if (!entry.targetId) continue;
+    if (entry.event === 'AbilityEntityFinished' || entry.event === 'PickupClosed')
+      active.delete(entry.targetId);
+    if (entry.event === 'PickupOpened' && entry.sourceId && typeof entry.data?.group === 'string')
+      active.set(entry.targetId, { group: entry.data.group, pickupFrame: entry.frame });
+  }
+  return active;
+}
 
 function scenarioFor(
   slug: string,
@@ -110,7 +124,7 @@ it.each([
   );
 });
 
-it('艾尔黛拉的影子按实体计数，手动拾取一个或在可拾取首帧自动拾取', () => {
+it('艾尔黛拉的影子按实体计数，手动拾取一个或在可拾取首帧自动拾取', async () => {
   const scenario = scenarioFor('ardelia', 'battleSkill', 'chr_0025_ardelia_normal_skill');
   const rule = gameDataRepository.getOperator('ardelia')!.timelineInteractions!.ardeliaDollyShadow!;
   const track = scenario.tracks[0]!;
@@ -120,7 +134,7 @@ it('艾尔黛拉的影子按实体计数，手动拾取一个或在可拾取首�
   const drops = availablePickups(before, 120);
   expect(drops.size).toBe(3);
   const count = (entries: typeof before, frame: number) =>
-    projectAbilityEntityCountStatus(entries, frame, track.id, rule.entityIds).entities.length;
+    projectAbilityEntityCountStatus(entries, frame, track.id, rule.entityIds).length;
   expect(count(before, 120)).toBe(3);
   scenario.markers.push({
     kind: 'pickup',
@@ -132,6 +146,20 @@ it('艾尔黛拉的影子按实体计数，手动拾取一个或在可拾取首�
   const manual = simulate(scenario, 150);
   expect(manual.filter(entry => entry.event === 'PickupEntered')).toHaveLength(1);
   expect(count(manual, 150)).toBe(2);
+
+  scenario.markers.push({
+    kind: 'pickup',
+    group: 'ardeliaDollyShadow',
+    id: 'pick-two',
+    frame: 120,
+    owner: operatorOwner(scenario, 0),
+  });
+  const two = simulate(scenario, 150);
+  expect(two.filter(e => e.event === 'PickupEntered').map(e => e.frame)).toEqual([120, 120]);
+  expect(count(two, 150)).toBe(1);
+  const service = createEditorSimulationService(gameDataRepository);
+  const live = await service.simulate(scenario, 150);
+  expect(live.receiptEntries).toEqual(two);
 
   scenario.battle.automaticPickup = true;
   const automatic = simulate(scenario, 150);

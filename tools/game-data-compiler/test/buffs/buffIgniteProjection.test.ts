@@ -1,3 +1,4 @@
+import { testCombatOperations } from '../../../../src/test/combatOperations';
 import { TargetContextOperationExecutor } from '../../../../src/core/combat/abilities/targetContextOperationExecutor';
 import { fixtureGameplayTagRegistry } from '../gameplayTagFixtures.ts';
 import { describe, expect, it } from 'vitest';
@@ -5,10 +6,13 @@ import { parseKnownNativeActionLeafSource } from '../../src/source/actionLeaf.ts
 import { parseNativeSequenceSource } from '../../src/source/controlFlow.ts';
 import { compileCombatActionSequenceSource } from '../../src/compiler/buffs/buffRuntimeProjection.ts';
 import { targetFixture } from '../sourceFixtures.ts';
-import { createActionGraphBuilder } from '../../src/compiler/actions/actionGraphBuilder.ts';
-import { readActionGraphChain } from '../../src/compiler/actions/actionGraphBuilder.ts';
+import {
+  createActionGraphBuilder,
+  readActionGraphChain,
+} from '../../src/compiler/actions/actionGraphBuilder.ts';
 import type { CompiledBuffStepSource } from '../../src/compiler/actions/combatActionProjectionTypes.ts';
 import { compileGraphSequence } from '../support/graphSequence.ts';
+import { BuffDefinitionOperationTarget } from '../../../../src/core/combat/buffs/buffDefinitionOperationTarget';
 import { BuffOperationExecutor } from '../../../../src/core/combat/buffs/buffOperationExecutor';
 import { CombatBuffContainer } from '../../../../src/core/combat/buffs/combatBuffs';
 import { CombatAttributeSet } from '../../../../src/core/combat/attributes/combatAttributes';
@@ -99,24 +103,19 @@ describe('公共 Buff 点燃投影', () => {
       },
       'other',
     );
-    const executor = new BuffOperationExecutor({
-      sourceId: 'caster',
-      queryTargets: (query, ctx) =>
-        new TargetContextOperationExecutor('caster', {
-          execute: () => false,
-          evaluate: () => false,
-        }).queryTargets(query, ctx),
-      resolveTarget: () => source,
-      resolveEventTarget: id => {
-        expect(id).toBe('enemy');
-        return owner;
-      },
-      delegate: {
-        execute: () => {
-          throw new Error('unexpected delegate');
+    const caster = new BuffDefinitionOperationTarget(source, { get: () => undefined });
+    const enemy = new BuffDefinitionOperationTarget(owner, { get: () => undefined });
+    const executor = testCombatOperations({
+      buffs: new BuffOperationExecutor({
+        sourceId: 'caster',
+        queryTargets: (query, ctx) =>
+          new TargetContextOperationExecutor('caster').queryTargets(query, ctx),
+        resolveTarget: () => caster,
+        resolveEventTarget: id => {
+          expect(id).toBe('enemy');
+          return enemy;
         },
-        evaluate: () => false,
-      },
+      }),
     });
     const runtime = new CombatActionSequenceRuntime(executor, {
       blackboard: new ActionBlackboard(),
@@ -126,7 +125,7 @@ describe('公共 Buff 点燃投影', () => {
       buffSourceId: 'caster',
       skillCastInfo: cast,
     });
-    expect(runtime.createSequence(project([rawIgnite()]).compiled()).executeInstant({})).toBe(true);
+    expect(runtime.createSequence(project([rawIgnite()]).compiled()).executeInstant()).toBe(true);
     expect(calls).toEqual([{ type: 'PhysicalStatus', sourceId: 'caster', skillCastInfo: cast }]);
   });
 

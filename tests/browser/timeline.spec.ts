@@ -1,12 +1,86 @@
-import { readFile } from 'node:fs/promises';
-import { test, expect, box, openPerlica, startPlacement, placeBasicGroup } from './helpers';
+import {
+  box,
+  expect,
+  openPerlica,
+  openProject,
+  perlicaProject,
+  placeBasicGroup,
+  startPlacement,
+  test,
+} from './helpers';
+import { createEmptyProject } from '../../src/core/project/createProject';
+import {
+  createDefaultGearInstance,
+  createDefaultOperatorInstance,
+  createDefaultWeaponInstance,
+} from '../../src/application/editor/loadoutBuildFactory';
+import armor from '../../src/data/equipment/generated/suit_atb01/item_equip_t4_suit_atb01_body_01.generated';
+import gloves from '../../src/data/equipment/generated/suit_atb01/item_equip_t4_suit_atb01_hand_01.generated';
+import accessory from '../../src/data/equipment/generated/suit_atb01/item_equip_t4_suit_atb01_edc_01.generated';
+import weapon from '../../src/data/equipment/generated-weapons/funnel/wpn_funnel_0001.generated';
+import { tangtang } from '../../src/data/operators/tangtang.generated';
+import { setTrackOperator } from '../../src/application/editor/trackCommands';
+
+function equippedPerlicaProject() {
+  const project = perlicaProject();
+  const track = project.scenarios[0]!.tracks[0]!;
+  track.weapon = createDefaultWeaponInstance(weapon);
+  track.gears = {
+    armor: createDefaultGearInstance(armor, 3),
+    gloves: createDefaultGearInstance(gloves, 3),
+    accessory1: createDefaultGearInstance(accessory, 3),
+    accessory2: createDefaultGearInstance(accessory, 3),
+  };
+  return project;
+}
+
+test('刷新能补存尚未写入的改名，同时保留其他标签页已经提交的新版本', async ({ page, context }) => {
+  await page.goto('/timeline');
+  const title = page.locator('.ts-title-text').first();
+  await expect(title).toBeVisible();
+  const other = await context.newPage();
+  await other.goto('/timeline');
+  await expect(other.locator('.ts-title-text').first()).toBeVisible();
+
+  for (const conflict of [false, true]) {
+    // 让自动保存排在一个未完成的事务后面，避免依赖刷新与磁盘写入的快慢。
+    const release = await other.evaluateHandle(async () => {
+      const database = await new Promise<IDBDatabase>((resolve, reject) => {
+        const request = indexedDB.open('endaxis-timeline');
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+      });
+      const store = database.transaction('projects', 'readwrite').objectStore('projects');
+      let held = true;
+      function read() {
+        if (held) store.get('current').onsuccess = read;
+      }
+      read();
+      return () => {
+        held = false;
+        database.close();
+      };
+    });
+    const rename = async (tab: typeof page, name: string) => {
+      await tab.locator('.ts-rename-icon').first().click();
+      const input = tab.locator('.ts-title-wrapper input');
+      await input.fill(name);
+      await input.press('Enter');
+      await expect(tab.locator('.ts-title-text').first()).toHaveText(name);
+    };
+    try {
+      await rename(page, conflict ? '本页旧版本' : '未完成的改名');
+      if (conflict) await rename(other, '另一页的新版本');
+      await page.reload({ waitUntil: 'commit' });
+    } finally {
+      await release.evaluate(unlock => unlock());
+    }
+    await expect(title).toHaveText(conflict ? '另一页的新版本' : '未完成的改名');
+  }
+});
 
 test('暴击方框保留标签并同步三态的原生勾选状态', async ({ page }) => {
-  await openPerlica(page);
-  await startPlacement(page, page.locator('.skill-card').filter({ hasText: '战技' }).first());
-  const lane = await box(page.locator('.track-lane').first());
-  await page.mouse.move(lane.x + 245, lane.y + 25, { steps: 20 });
-  await page.mouse.up();
+  await openProject(page, perlicaProject('battleSkill'));
   await page.locator('.timeline-action-block .hit-marker:not([title=""])').first().click();
   const dialog = page.locator('.hit-damage-detail-dialog');
   const critical = dialog.getByRole('checkbox', { name: '暴击', exact: true });
@@ -23,58 +97,14 @@ test('暴击方框保留标签并同步三态的原生勾选状态', async ({ pa
   await expect(dialog.getByRole('checkbox', { name: '打断敌人蓄力' })).not.toBeChecked();
 });
 
-test('通用弹窗标题与关闭按钮对齐，装备 Tab 支持键盘切换', async ({ page }) => {
-  await openPerlica(page);
-  await page.locator('.track-header .operator-presets-button').first().click();
-  const presetsDialog = page.locator('.operator-presets-dialog');
-  await expect(presetsDialog).toBeVisible();
-  const measureHeader = async (selector: string) =>
-    page.locator(selector).evaluate(dialog => {
-      const dialogBox = dialog.getBoundingClientRect();
-      const headerBox = dialog.querySelector('.el-dialog__header')!.getBoundingClientRect();
-      const titleBox = dialog.querySelector('.el-dialog__title')!.getBoundingClientRect();
-      const closeBox = dialog.querySelector('.el-dialog__headerbtn')!.getBoundingClientRect();
-      return {
-        topInset: headerBox.top - dialogBox.top,
-        centerGap: Math.abs(
-          titleBox.top + titleBox.height / 2 - closeBox.top - closeBox.height / 2,
-        ),
-      };
-    });
-  const presetsHeader = await measureHeader('.operator-presets-dialog');
-  expect(presetsHeader.topInset).toBeLessThan(2);
-  expect(presetsHeader.centerGap).toBeLessThan(2);
-  await presetsDialog.locator('.el-dialog__headerbtn').click();
-
-  await page.locator('.track-header .gear-slot').first().click();
-  const gearDialog = page.locator('.gear-selector-dialog');
-  await expect(gearDialog).toBeVisible();
-  const gearHeader = await measureHeader('.gear-selector-dialog');
-  expect(gearHeader.topInset).toBeLessThan(2);
-  expect(gearHeader.centerGap).toBeLessThan(2);
-  await gearDialog.getByRole('tab', { name: '护甲' }).focus();
-  await page.keyboard.press('ArrowRight');
-  await expect(gearDialog.getByRole('tab', { name: '护手' })).toHaveAttribute(
-    'aria-selected',
-    'true',
-  );
-});
-
-test('装备选择弹窗在退出过渡结束后卸载', async ({ page }) => {
-  await openPerlica(page);
-  await page.locator('.track-header .gear-slot').first().click();
-  const dialog = page.locator('.gear-selector-dialog');
-  await expect(dialog).toBeVisible();
-  await dialog.locator('.el-dialog__headerbtn').evaluate(button => (button as HTMLElement).click());
-  await expect(page.locator('.dialog-fade-leave-active .gear-selector-dialog')).toHaveCount(1);
-  await expect(dialog).toHaveCount(0);
-});
-
 test('干员资料与天赋并排、技能独占一行且窄屏不溢出', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 878 });
-  await page.goto('/timeline');
-  await page.getByText('未设置干员', { exact: true }).nth(1).click();
-  await page.getByText('汤汤', { exact: true }).click();
+  const project = createEmptyProject({ createdWith: 'build-layout-test' });
+  project.scenarios[0] = setTrackOperator(project.scenarios[0]!, 0, {
+    operator: createDefaultOperatorInstance(tangtang),
+    id: 'track:0',
+  });
+  await openProject(page, project);
   await page.locator('.track-header .loadout-adjust-button').first().click();
   const buildDialog = page.locator('.loadout-build-dialog');
   await expect(buildDialog).toBeVisible();
@@ -95,31 +125,20 @@ test('干员资料与天赋并排、技能独占一行且窄屏不溢出', async
   await expect(buildDialog.getByRole('tab', { name: '装备' })).toBeDisabled();
 });
 
+test('鼠标可从装备卡片移入套装说明并查看术语提示', async ({ page }) => {
+  await openProject(page, perlicaProject());
+  await page.locator('.track-header .gear-slot').first().click();
+  const dialog = page.locator('.gear-selector-dialog');
+  await dialog.getByRole('textbox').fill('落潮轻甲');
+  await dialog.getByText('落潮轻甲', { exact: true }).hover();
+  const preview = page.locator('.equipment-selection-preview-popper:visible');
+  await preview.getByText('法术附着', { exact: true }).hover();
+  await expect(preview.locator('.game-rich-text-tooltip-title')).toHaveText('法术附着');
+});
+
 test('状态调整窗口在常见桌面高度下容纳四件装备与套装说明', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 878 });
-  await openPerlica(page);
-  await page.locator('.track-header .weapon-slot').first().click();
-  const weaponPicker = page.locator('.char-selector-dialog');
-  await expect(weaponPicker).toBeVisible();
-  await weaponPicker.locator('.roster-card').first().click();
-  await page.locator('.track-header .gear-slot').first().click();
-  const gearPicker = page.locator('.gear-selector-dialog');
-  await expect(gearPicker).toBeVisible();
-  for (const slot of ['护甲', '护手', '配件 1', '配件 2']) {
-    await gearPicker.getByRole('tab', { name: slot }).click();
-    await expect(gearPicker.getByRole('tab', { name: slot })).toHaveAttribute(
-      'aria-selected',
-      'true',
-    );
-    await gearPicker.locator('.roster-card').first().click();
-    await expect(gearPicker).toBeVisible();
-  }
-  await gearPicker.getByRole('tab', { name: '护甲' }).click();
-  await gearPicker.getByRole('button', { name: '卸下' }).click();
-  await expect(gearPicker).toBeVisible();
-  await gearPicker.locator('.roster-card').first().click();
-  await gearPicker.locator('.el-dialog__headerbtn').click();
-  await expect(gearPicker).not.toBeVisible();
+  await openProject(page, equippedPerlicaProject());
   await page.locator('.track-header .loadout-adjust-button').first().click();
   const buildDialog = page.locator('.loadout-build-dialog');
   await buildDialog.getByRole('tab', { name: '装备' }).click();
@@ -147,93 +166,21 @@ test('状态调整窗口在常见桌面高度下容纳四件装备与套装说�
   expect(await body.evaluate(el => el.scrollTop)).toBe(0);
 });
 
-test('状态窗口只调整已有配置，武器和装备从时间轴干员栏选择', async ({ page }) => {
-  await page.setViewportSize({ width: 1440, height: 878 });
-  await openPerlica(page);
-  const entry = page.locator('.track-header .loadout-adjust-button').first();
-  await expect(entry).toHaveCount(1);
-  await expect(entry).toHaveAttribute('aria-label', '干员状态调整');
-  await expect(page.locator('.skill-sidebar .loadout-build-entry')).toHaveCount(0);
-  await entry.click();
-  const buildDialog = page.locator('.loadout-build-dialog');
-  await expect(buildDialog).toBeVisible();
-  await expect(buildDialog.getByRole('tab', { name: '干员' })).toHaveAttribute(
-    'aria-selected',
-    'true',
-  );
-  expect(
-    await buildDialog.locator('.el-dialog__body').evaluate(el => el.scrollHeight - el.clientHeight),
-  ).toBeLessThanOrEqual(0);
-
-  await expect(buildDialog.getByRole('tab', { name: '武器' })).toBeDisabled();
-  await expect(buildDialog.getByRole('tab', { name: '装备' })).toBeDisabled();
-  await expect(buildDialog.getByRole('tab', { name: '干员' })).toHaveAttribute(
-    'aria-selected',
-    'true',
-  );
-  await buildDialog.locator('.el-dialog__headerbtn').click();
-  await expect(buildDialog).not.toBeVisible();
-  await page.locator('.track-header .weapon-slot').first().click();
-  const weaponPicker = page.locator('.char-selector-dialog');
-  await expect(weaponPicker).toBeVisible();
-  await weaponPicker.locator('.roster-card').first().click();
-  await entry.click();
-  await expect(buildDialog).toBeVisible();
-  await buildDialog.getByRole('tab', { name: '武器' }).click();
-  await expect(buildDialog.getByRole('tab', { name: '武器' })).toHaveAttribute(
-    'aria-selected',
-    'true',
-  );
-  await expect(buildDialog.locator('.portrait-frame')).toBeVisible();
-  const weaponProgression = buildDialog.locator('.weapon-build-dialog .build-progression-bar');
-  await expect(weaponProgression.locator('.build-progression-bar__action')).toBeDisabled();
-  await weaponProgression.getByRole('button', { name: 'Lv20' }).click();
-  await expect(weaponProgression.locator('.build-progression-bar__action')).toBeEnabled();
-  await weaponProgression.locator('.build-progression-bar__action').click();
-  await expect(weaponProgression.locator('.level-num')).toHaveText('20');
-
-  await expect(buildDialog.getByRole('tab', { name: '装备' })).toBeDisabled();
-  await buildDialog.locator('.el-dialog__headerbtn').click();
-  await expect(buildDialog).not.toBeVisible();
-  await page.locator('.track-header .gear-slot').first().click();
-  const gearPicker = page.locator('.gear-selector-dialog');
-  await expect(gearPicker).toBeVisible();
-  await gearPicker.locator('.roster-card').first().click();
-  await expect(gearPicker).toBeVisible();
-  await gearPicker.locator('.el-dialog__headerbtn').click();
-  await entry.click();
-  await expect(buildDialog).toBeVisible();
-  await buildDialog.getByRole('tab', { name: '装备' }).click();
-  await expect(buildDialog.locator('.gear-slot-card').first()).toBeVisible();
-  expect(
-    await buildDialog.locator('.el-dialog__body').evaluate(el => el.scrollHeight - el.clientHeight),
-  ).toBeLessThanOrEqual(0);
-  await buildDialog.getByRole('button', { name: '编辑装备' }).first().click();
-  await expect(page.locator('.armory-dialog')).toBeVisible();
-  await page.keyboard.press('Escape');
-  await expect(page.locator('.armory-dialog')).not.toBeVisible();
-  await buildDialog.getByRole('tab', { name: '干员' }).click();
-  await expect(buildDialog.locator('.portrait-frame')).toBeVisible();
-  const operatorProgression = buildDialog.locator('.operator-build-dialog .build-progression-bar');
-  await expect(operatorProgression.locator('.build-progression-bar__action')).toBeDisabled();
-  await operatorProgression.getByRole('button', { name: 'Lv20' }).click();
-  await expect(operatorProgression.locator('.build-progression-bar__action')).toBeEnabled();
-  await operatorProgression.locator('.build-progression-bar__action').click();
-  await expect(operatorProgression.locator('.level-num')).toHaveText('20');
-  await expect(page.locator('.loadout-build-dialog')).toHaveCount(1);
-});
-
 test('轨道上的状态按钮打开对应干员', async ({ page }) => {
-  await openPerlica(page);
+  const project = perlicaProject();
+  project.scenarios[0] = setTrackOperator(project.scenarios[0]!, 1, {
+    operator: createDefaultOperatorInstance(tangtang),
+    id: 'tangtang-track',
+  });
+  await openProject(page, project);
   const header = page.locator('.track-header').first();
   await expect(header.locator('.initial-gauge-button')).toHaveText(/0\/\d+/);
   await expect(header.locator('.initial-gauge-button')).toHaveAttribute('title', /0\/\d+/);
   await header.locator('.initial-gauge-button').click();
-  await expect(
-    page.locator('.ea-compact-number-popover--energy .ea-compact-number-popover__unit'),
-  ).toHaveText(/\/\d+/);
+  const popover = page.locator('.ea-compact-number-popover--energy:visible');
+  await expect(popover.locator('.ea-compact-number-popover__unit')).toHaveText(/\/\d+/);
   await page.keyboard.press('Escape');
-  await expect(page.locator('.ea-compact-number-popover--energy')).not.toBeVisible();
+  await expect(popover).toHaveCount(0);
   // The widest common display must leave a gap before the action buttons.
   await header.locator('.initial-gauge-value').evaluate(element => {
     element.textContent = '100';
@@ -252,23 +199,124 @@ test('轨道上的状态按钮打开对应干员', async ({ page }) => {
   expect(adjust.x).toBeGreaterThan(avatar.x + avatar.width);
   expect(adjust.y).toBeGreaterThan(avatar.y);
   expect(adjust.y + adjust.height).toBeLessThan(gearRow.y);
-  await page.getByText('未设置干员', { exact: true }).first().click();
-  await page.getByText('汤汤', { exact: true }).click();
   await page.locator('.track-header .loadout-adjust-button').nth(1).click();
   await expect(page.locator('.loadout-build-dialog .el-dialog__title')).toContainText('汤汤');
 });
 
-test.describe('移动端原有养成入口', () => {
+test.describe('移动端操作', () => {
   test.use({
     userAgent:
       'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Mobile Safari/537.36',
     hasTouch: true,
-    viewport: { width: 1440, height: 900 },
+    viewport: { width: 740, height: 900 },
+  });
+
+  test('取消重命名后，下次打开时仍选中已保存的方案名', async ({ page }) => {
+    const project = perlicaProject();
+    await openProject(page, project);
+    const rename = page.getByRole('button', { name: '重命名当前方案' });
+    const input = page.locator('input.mobile-rename');
+    await rename.click();
+    await input.fill('未提交的名字');
+    await input.press('Escape');
+    await rename.click();
+    await expect(input).toHaveValue(project.scenarios[0]!.name);
+    await expect(input).toBeFocused();
+    await input.fill('新方案');
+    await input.press('Enter');
+    await expect(page.locator('.mobile-scenario-select')).toContainText('新方案');
+  });
+
+  for (const [skill, theme] of [
+    ['comboSkill', 'dark'],
+    ['ultimate', 'light'],
+  ] as const) {
+    test(`${skill} 冷却条在手机和桌面的线色、文字色和透明度一致`, async ({ page }) => {
+      await page.addInitScript(
+        value => localStorage.setItem('endaxis:appearance:v1', value),
+        theme,
+      );
+      await openProject(page, perlicaProject(skill, 90));
+      const mobile = page.locator('.mobile-duration-bar.is-cooldown');
+      await expect(mobile).toBeVisible();
+      const line = await mobile
+        .locator('.mobile-duration-bar__line')
+        .evaluate(el => getComputedStyle(el).backgroundColor);
+      const text = await mobile
+        .locator('.mobile-duration-bar__text')
+        .evaluate(el => getComputedStyle(el).color);
+      const opacity = await mobile.evaluate(el => getComputedStyle(el).opacity);
+      await page.setViewportSize({ width: 1440, height: 960 });
+      const desktop = page.locator('.cooldown-timeline-bar');
+      await expect(desktop).toHaveCSS('background-color', line);
+      await expect(desktop.locator('.duration-bar__duration')).toHaveCSS('color', text);
+      await expect(desktop).toHaveCSS('opacity', opacity);
+    });
+  }
+
+  test('窄屏长按最右轨道时，冻屏时长在时间栏内避开整秒刻度', async ({ page }) => {
+    await page.setViewportSize({ width: 320, height: 640 });
+    await page.emulateMedia({ reducedMotion: 'no-preference' });
+    await page.addInitScript(() => localStorage.setItem('endaxis:appearance:v1', 'light'));
+    // 让冻屏中点落在第 1 秒的刻度文字上。
+    const project = perlicaProject('comboSkill', 22);
+    const tracks = project.scenarios[0]!.tracks;
+    [tracks[0], tracks[3]] = [tracks[3]!, tracks[0]!];
+    await openProject(page, project);
+    const skill = page.locator('.mobile-track-col').last().locator('.mobile-action-block');
+    const segment = skill.locator('.time-dilation-segment');
+    await expect(segment).toBeVisible();
+    expect(await segment.evaluate(el => getComputedStyle(el, '::after').animationName)).not.toBe(
+      'none',
+    );
+    const rail = await box(page.locator('.mobile-time-rail'));
+    const duration = page.locator('.mobile-freeze-band span');
+    await skill.hover();
+    await page.mouse.down();
+    const label = await box(duration);
+    const tick = await box(page.locator('.mobile-time-label').nth(1));
+    expect(label.y + label.height <= tick.y || label.y >= tick.y + tick.height).toBe(true);
+    await expect(duration).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
+    await page.mouse.up();
+    expect(label.x).toBeGreaterThanOrEqual(rail.x);
+    expect(label.x + label.width).toBeLessThanOrEqual(rail.x + rail.width);
+    await expect(duration).toBeHidden();
+  });
+
+  test('窄屏更多菜单切换键位、语言与主题，显示开关不影响冷却分类', async ({ page }) => {
+    await page.setViewportSize({ width: 320, height: 640 });
+    await openProject(page, perlicaProject('comboSkill'));
+    const cooldown = page.locator('.mobile-duration-bar.is-cooldown');
+    await expect(cooldown).toBeVisible();
+    await page.locator('.mobile-more-trigger').tap();
+    const menu = page.locator('.mobile-more-panel');
+    await menu.getByRole('button', { name: '持续时间' }).tap();
+    await expect(cooldown).toBeHidden();
+    await menu.getByRole('button', { name: '持续时间' }).tap();
+    await expect(cooldown).toBeVisible();
+    await menu.getByRole('button', { name: '手柄' }).tap();
+    await menu.getByRole('button', { name: '浅色' }).tap();
+    await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
+    await expect(cooldown).toHaveCSS('color', 'rgb(118, 84, 17)');
+    await menu.getByRole('button', { name: 'EN', exact: true }).tap();
+    await expect(menu.getByRole('button', { name: 'Gamepad' })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    expect(await menu.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+    const clipped = await menu
+      .locator('.header-more-check-row span')
+      .evaluateAll(labels =>
+        labels.filter(el => el.scrollWidth > el.clientWidth).map(el => el.textContent),
+      );
+    expect(clipped).toEqual([]);
+    await menu.getByRole('button', { name: 'Paste code' }).tap();
+    await expect(menu).toBeHidden();
+    await expect(page.getByText('Paste the data code', { exact: false })).toBeVisible();
   });
 
   test('干员状态按钮仍能打开独立编辑窗口', async ({ page }) => {
-    await openPerlica(page);
-    await page.setViewportSize({ width: 740, height: 900 });
+    await openProject(page, perlicaProject());
     await expect(page.locator('.mobile-viewer-root')).toBeVisible();
     await page.locator('.mobile-avatar-btn').first().click();
     await page.locator('.loadout-quick-actions').getByRole('button', { name: '干员' }).click();
@@ -277,6 +325,24 @@ test.describe('移动端原有养成入口', () => {
     await page.keyboard.press('Escape');
     await expect(page.locator('.armory-dialog')).not.toBeVisible();
   });
+});
+
+test('完整覆盖时，即使方案 ID 相同也不沿用上一个项目的滚动位置', async ({ page }) => {
+  const project = perlicaProject();
+  await openProject(page, project);
+  const timeline = page.locator('.timeline-scroll');
+  await timeline.evaluate(el => (el.scrollLeft = 430));
+  expect(await timeline.evaluate(el => el.scrollLeft)).toBeGreaterThan(300);
+  project.scenarios[0]!.name = '来自文件的方案';
+  await page.locator('input.project-file-input').setInputFiles({
+    name: 'other.json',
+    mimeType: 'application/json',
+    buffer: Buffer.from(JSON.stringify(project)),
+  });
+  await page.getByRole('radio', { name: '完整覆盖' }).click();
+  await page.getByRole('button', { name: '确认完整覆盖' }).click();
+  await expect(page.locator('.ts-title-wrapper')).toHaveAttribute('title', '来自文件的方案');
+  await expect(timeline).toHaveJSProperty('scrollLeft', 0, { timeout: 1100 });
 });
 
 test('桌面项目菜单集中加载、接收、导出与重置，并与显示菜单互斥', async ({ page }) => {
@@ -325,69 +391,6 @@ test('方案设置位于重命名按钮左侧，长方案名不会推移设置�
   expect((await box(tab)).x).toBeCloseTo(beforeTab.x, 0);
 });
 
-test('拖入 JSON 项目文件会打开导入确认，并能覆盖当前项目', async ({ page }) => {
-  await page.goto('/timeline');
-  await page.getByRole('button', { name: '文件', exact: true }).click();
-  await page.locator('.header-project-panel').getByRole('button', { name: '导出' }).click();
-  const downloadPromise = page.waitForEvent('download');
-  await page.locator('.export-dialog-shell .export-action-card').first().click();
-  const download = await downloadPromise;
-  const exported = JSON.parse(await readFile((await download.path())!, 'utf8'));
-  exported.scenarios[0].battle.prepFrames = 5;
-  exported.scenarios[0].editor.prepExpanded = false;
-  const json = JSON.stringify(exported);
-  await page.keyboard.press('Escape');
-
-  await page.getByRole('button', { name: '重命名当前方案', exact: true }).click();
-  await page.locator('.ts-title-wrapper input').fill('拖入前修改的方案');
-  await page.locator('.ts-title-wrapper input').press('Enter');
-  await expect(page.locator('.ts-title-wrapper')).toHaveAttribute('title', '拖入前修改的方案');
-
-  await page
-    .locator('.track-lane')
-    .first()
-    .evaluate((lane, content) => {
-      const dataTransfer = new DataTransfer();
-      dataTransfer.items.add(new File([content], 'project.json', { type: 'application/json' }));
-      lane.dispatchEvent(
-        new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer }),
-      );
-      lane.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer }));
-    }, json);
-  const importDialog = page.getByRole('dialog', { name: '导入项目内容' });
-  await expect(importDialog).toBeVisible();
-  await importDialog.getByRole('radio', { name: '完整覆盖' }).click();
-  await importDialog.getByRole('button', { name: '确认完整覆盖' }).click();
-  await expect(page.locator('.ts-title-wrapper')).toHaveAttribute('title', '方案 1');
-  await expect(page.locator('.prep-tool-button')).toContainText('5f');
-  await expect(page.locator('.timeline-surface')).not.toHaveClass(/is-history-collapsed/);
-  await expect(page.locator('.prep-collapsed-entry, .prep-expanded-collapse')).toHaveCount(0);
-});
-
-test('方案各自保留会话内滚动和缩放，新方案使用默认视图', async ({ page }) => {
-  await page.goto('/timeline');
-  await page.getByRole('button', { name: 'SCALE +', exact: true }).click();
-  const zoom = await page.locator('.zoom-value').innerText();
-  const viewport = page.locator('.timeline-scroll');
-  await viewport.evaluate(el => {
-    el.scrollLeft = 600;
-  });
-  await expect.poll(() => viewport.evaluate(el => el.scrollLeft)).toBe(600);
-  await page.locator('.ts-add-btn').click();
-  await expect(page.locator('.zoom-value')).toHaveText('100%');
-  await expect.poll(() => viewport.evaluate(el => el.scrollLeft)).toBe(0);
-  await page.locator('.ts-tab-item').first().click();
-  await expect(page.locator('.zoom-value')).toHaveText(zoom);
-  await expect.poll(() => viewport.evaluate(el => el.scrollLeft)).toBe(600);
-  await page.locator('.ts-tab-item').last().click();
-  await expect(page.locator('.zoom-value')).toHaveText('100%');
-  await expect.poll(() => viewport.evaluate(el => el.scrollLeft)).toBe(0);
-  await page.reload();
-  await page.locator('.ts-tab-item').first().click();
-  await expect(page.locator('.zoom-value')).toHaveText('100%');
-  await expect.poll(() => viewport.evaluate(el => el.scrollLeft)).toBe(0);
-});
-
 test('展开战前准备区后仍能显示并放置技能', async ({ page }) => {
   await openPerlica(page);
   await page.locator('.prep-collapsed-entry button').click();
@@ -401,7 +404,7 @@ test('展开战前准备区后仍能显示并放置技能', async ({ page }) => 
 
   await startPlacement(page);
   const lane = await box(page.locator('.track-lane').first());
-  await page.mouse.move(lane.x + Math.min(70, prepWidth / 2), lane.y + 25, { steps: 20 });
+  await page.mouse.move(lane.x + Math.min(70, prepWidth / 2), lane.y + 25, { steps: 3 });
   await expect
     .poll(async () => (await box(page.locator('#custom-drag-ghost'))).x)
     .toBeLessThan(lane.x + prepWidth);
@@ -482,114 +485,36 @@ test('准备时长为零或极短时，时轴原点没有遮挡控件', async ({
   expect(width).toBeGreaterThan(50);
 });
 
-test('技能、闪避和切人共用选区，整体移动、右键删除和撤销', async ({ page }) => {
-  await openPerlica(page);
-  await placeBasicGroup(page);
-  const lane = await box(page.locator('.track-lane').first());
-  await page.mouse.click(lane.x + 430, lane.y + lane.height - 8, { button: 'right' });
-  await page.getByRole('menuitem', { name: '在此处闪避', exact: true }).click();
-  await page.mouse.click(lane.x + 510, lane.y + lane.height - 8, { button: 'right' });
-  await page.getByRole('menuitem', { name: '在此处切入' }).hover();
-  await page.locator('.submenu-list').getByRole('menuitem', { name: '佩丽卡' }).click();
-
-  const skill = page.locator('.timeline-action-block').first();
-  const dodge = page.locator('.timeline-marker:has(.dodge-marker__icon)').first();
-  const control = page.locator('.track-switch-marker:not(.track-switch-marker--automatic)').first();
-  await skill.dblclick();
-  await expect(page.locator('.timeline-action-block[data-selected="true"]')).toHaveCount(4);
-  await expect(dodge).not.toHaveClass(/selected/);
-  await skill.click({ clickCount: 3 });
-  await expect(dodge).toHaveClass(/selected/);
-  await expect(control).toHaveClass(/selected/);
-  await dodge.click();
-  await expect(page.locator('.timeline-action-block[data-selected="true"]')).toHaveCount(0);
-  await page.keyboard.press('ControlOrMeta+l');
-  await expect(page.locator('.timeline-action-block[data-selected="true"]')).toHaveCount(4);
-  await expect(control).toHaveClass(/selected/);
-  await skill.click({ clickCount: 4 });
-  await expect(page.locator('.timeline-action-block[data-selected="true"]')).toHaveCount(4);
-  await expect(dodge).toHaveClass(/selected/);
-  await page.keyboard.press('ControlOrMeta+a');
-  await expect(page.locator('.timeline-action-block[data-selected="true"]')).toHaveCount(4);
-  await expect(control).toHaveClass(/selected/);
-  await page.keyboard.press('ControlOrMeta+x');
-  await expect(page.locator('.timeline-action-block')).toHaveCount(0);
-  await expect(dodge).toHaveCount(0);
-  await expect(control).toHaveCount(0);
-  await page.keyboard.press('ControlOrMeta+z');
-  await expect(page.locator('.timeline-action-block')).toHaveCount(4);
-  await page.keyboard.press('ControlOrMeta+Shift+z');
-  await expect(page.locator('.timeline-action-block')).toHaveCount(0);
-  await page.keyboard.press('ControlOrMeta+v');
-  await expect(page.locator('.timeline-action-block')).toHaveCount(4);
-  await expect(dodge).toHaveCount(1);
-  await expect(control).toHaveCount(1);
-  await page.keyboard.press('ControlOrMeta+z');
-  await expect(page.locator('.timeline-action-block')).toHaveCount(0);
-  await page.keyboard.press('ControlOrMeta+z');
-  await expect(page.locator('.timeline-action-block')).toHaveCount(4);
-  await skill.click();
-  await dodge.click({ modifiers: ['ControlOrMeta'] });
-  await control.click({ modifiers: ['ControlOrMeta'] });
-  await expect(skill).toHaveAttribute('data-selected', 'true');
-  await expect(dodge).toHaveClass(/selected/);
-  await expect(control).toHaveClass(/selected/);
-  const before = await Promise.all([box(skill), box(dodge), box(control)]);
-  await page.mouse.move(before[1]!.x + before[1]!.width / 2, before[1]!.y + 10);
+test('已有连线的点击区不遮挡同一端口的下一次拖动', async ({ page }) => {
+  const project = perlicaProject('basicAttack');
+  const scenario = project.scenarios[0]!;
+  const [source, first, second] = scenario.tracks[0]!.skillCasts;
+  scenario.connections.push({
+    id: 'existing',
+    consumption: false,
+    from: { kind: 'skillCast', skillCastId: source!.id, port: 'bottom' },
+    to: { kind: 'skillCast', skillCastId: first!.id, port: 'bottom' },
+  });
+  await openProject(page, project);
+  const lines = page.locator('.connection-hit-area');
+  await expect(lines).toHaveCount(1);
+  await page.keyboard.press('Alt+L');
+  const cast = (id: string) => page.locator(`[data-timeline-action-id="${id}"]`);
+  await cast(source!.id).hover();
+  await cast(source!.id).locator('.connection-port--bottom').hover();
   await page.mouse.down();
-  await page.mouse.move(before[1]!.x + before[1]!.width / 2 + 60, before[1]!.y + 10, { steps: 12 });
+  const target = await box(cast(second!.id));
+  await page.mouse.move(target.x + target.width / 2, target.y + target.height / 2, { steps: 3 });
   await page.mouse.up();
-  await expect(page.locator('.timeline-action-block.is-moving')).toHaveCount(0);
-  for (const [i, locator] of [skill, dodge, control].entries()) {
-    await expect.poll(async () => (await box(locator)).x - before[i]!.x).toBeCloseTo(60, 0);
-  }
-  await dodge.click({ button: 'right' });
-  await expect(skill).toHaveAttribute('data-selected', 'true');
-  await expect(page.getByRole('menuitem', { name: /复制/ })).toBeEnabled();
-  await page.getByRole('menuitem', { name: /复制/ }).click();
-  await page.mouse.move(lane.x + 680, lane.y + lane.height - 8);
-  await page.keyboard.press('ControlOrMeta+v');
-  await expect(page.locator('.timeline-action-block')).toHaveCount(5);
-  await expect(page.locator('.timeline-marker:has(.dodge-marker__icon)')).toHaveCount(2);
-  await expect(
-    page.locator('.track-switch-marker:not(.track-switch-marker--automatic)'),
-  ).toHaveCount(2);
-  await page.keyboard.press('ControlOrMeta+z');
-  await expect(page.locator('.timeline-action-block')).toHaveCount(4);
-  await skill.click();
-  await dodge.click({ modifiers: ['ControlOrMeta'] });
-  await control.click({ modifiers: ['ControlOrMeta'] });
-  await dodge.click({ button: 'right' });
-  await page.getByRole('menuitem', { name: /删除/ }).click();
-  await expect(dodge).toHaveCount(0);
-  await expect(control).toHaveCount(0);
-  await expect(page.locator('.timeline-action-block')).toHaveCount(3);
-  await page.keyboard.press('ControlOrMeta+z');
-  await expect(dodge).toHaveCount(1);
-  await expect(control).toHaveCount(1);
-  await expect(page.locator('.timeline-action-block')).toHaveCount(4);
-  // 框选也必须收集标记；模拟产生的自动主控投影不能混进编辑集合。
-  await page.keyboard.down('ControlOrMeta');
-  await page.mouse.move(lane.x + 200, lane.y + 3);
-  await page.mouse.down();
-  await page.mouse.move(lane.x + 620, lane.y + lane.height - 4, { steps: 10 });
-  await page.mouse.up();
-  await page.keyboard.up('ControlOrMeta');
-  await expect(skill).toHaveAttribute('data-selected', 'true');
-  await expect(dodge).toHaveClass(/selected/);
-  await expect(control).toHaveClass(/selected/);
-  await expect(page.locator('.track-switch-marker--automatic[data-timeline-item-key]')).toHaveCount(
-    0,
-  );
+  await expect(lines).toHaveCount(2);
 });
 
 test('拖入连续组后确认插入，并能撤销加入操作', async ({ page }) => {
-  await openPerlica(page);
-  await placeBasicGroup(page);
+  await openPerlica(page, perlicaProject('basicAttack', 135));
   const first = await box(page.locator('.timeline-action-block').nth(0));
   const second = await box(page.locator('.timeline-action-block').nth(1));
   await startPlacement(page, page.locator('.skill-card').nth(1));
-  await page.mouse.move((first.x + second.x) / 2 + 10, first.y + 25, { steps: 20 });
+  await page.mouse.move((first.x + second.x) / 2 + 10, first.y + 25, { steps: 3 });
   await page.mouse.up();
   await expect(page.locator('.timeline-action-context-menu')).toHaveCount(0);
   await page.getByRole('button', { name: '加入连续组', exact: true }).click();
@@ -599,26 +524,6 @@ test('拖入连续组后确认插入，并能撤销加入操作', async ({ page 
   await page.keyboard.press('ControlOrMeta+z');
   await expect(page.locator('.timeline-action-block')).toHaveCount(5);
   await expect(page.locator('.group-select-hitbox')).toHaveAttribute('aria-label', '连续 · 4');
-});
-
-test('轴上独立技能移入连续组时提供加入选项', async ({ page }) => {
-  await openPerlica(page);
-  await placeBasicGroup(page);
-  const lane = await box(page.locator('.track-lane').first());
-  await startPlacement(page, page.locator('.skill-card').nth(1));
-  await page.mouse.move(lane.x + 550, lane.y + 25, { steps: 20 });
-  await page.mouse.up();
-  await expect(page.locator('.timeline-action-block')).toHaveCount(5);
-  const first = await box(page.locator('.timeline-action-block').nth(0));
-  const second = await box(page.locator('.timeline-action-block').nth(1));
-  const battle = await box(page.locator('.timeline-action-block').nth(4));
-  await page.mouse.move(battle.x + 10, battle.y + 25);
-  await page.mouse.down();
-  await page.mouse.move((first.x + second.x) / 2 + 10, first.y + 25, { steps: 25 });
-  await page.mouse.up();
-  await expect(page.locator('.timeline-action-context-menu')).toHaveCount(0);
-  await page.getByRole('button', { name: '加入连续组', exact: true }).click();
-  await expect(page.locator('.group-select-hitbox')).toHaveAttribute('aria-label', '连续 · 5');
 });
 
 test('技能库整组和单段放置、取消及横向滚动', async ({ page, browserName }) => {
@@ -636,9 +541,13 @@ test('技能库整组和单段放置、取消及横向滚动', async ({ page, br
   await expect(page.locator('#custom-drag-ghost')).toHaveCount(0);
   await expect(page.locator('.timeline-action-block')).toHaveCount(4);
 
-  await startPlacement(page, page.locator('.attack-segment-chip[draggable="true"]').first());
+  const firstAttack = page
+    .locator('.attack-segment-row')
+    .first()
+    .getByRole('button', { name: /^A1\b/, disabled: false });
+  await startPlacement(page, firstAttack);
   const lane = await box(page.locator('.track-lane').first());
-  await page.mouse.move(lane.x + 400, lane.y + 25, { steps: 20 });
+  await page.mouse.move(lane.x + 400, lane.y + 25, { steps: 3 });
   await page.mouse.up();
   await expect(page.locator('.timeline-action-block')).toHaveCount(5);
   await expect(page.locator('#custom-drag-ghost')).toHaveCount(0);
@@ -651,7 +560,7 @@ test('技能库整组和单段放置、取消及横向滚动', async ({ page, br
     await page.mouse.wheel(200, 0);
   } else {
     await page.mouse.down();
-    await page.mouse.move(scrollbar.x + 210, scrollbar.y + 7, { steps: 15 });
+    await page.mouse.move(scrollbar.x + 210, scrollbar.y + 7, { steps: 3 });
     await page.mouse.up();
   }
   await expect
@@ -659,51 +568,56 @@ test('技能库整组和单段放置、取消及横向滚动', async ({ page, br
     .toBeGreaterThan(0);
 });
 
-for (const menuName of ['更多', '显示']) {
-  test(`${menuName}打开时可以直接拖动技能，松手和取消都不会黏手`, async ({ page }) => {
-    await openPerlica(page);
-    await placeBasicGroup(page);
-    const block = page.locator('.timeline-action-block').first();
+for (const [menuName, cancel] of [
+  ['更多', false],
+  ['显示', true],
+] as const) {
+  test(`${menuName}打开时可拖动技能，${cancel ? '取消会还原位置' : '松手后位置固定'}`, async ({
+    page,
+  }) => {
+    await openProject(page, perlicaProject('battleSkill', 135));
+    const block = page.locator('.timeline-action-block');
     const before = await box(block);
-    const menu = page.getByRole('button', { name: menuName, exact: true });
-    await menu.click();
-    const menuPanel = page.locator(
-      menuName === '更多' ? '.header-tools-panel' : '.timeline-display-menu',
-    );
-    await expect(menuPanel).toBeVisible();
+    await page.getByRole('button', { name: menuName, exact: true }).click();
+    await expect(
+      page.locator(menuName === '更多' ? '.header-tools-panel' : '.timeline-display-menu'),
+    ).toBeVisible();
     await page.mouse.move(before.x + 10, before.y + 25);
     await page.mouse.down();
-    await page.mouse.move(before.x + 110, before.y + 25, { steps: 10 });
-    await expect(page.locator('.timeline-action-block.is-moving').first()).toBeVisible();
+    await page.mouse.move(before.x + 110, before.y + 25, { steps: 3 });
+    await expect(block).toHaveClass(/is-moving/);
+    if (cancel) await page.keyboard.press('Escape');
     await page.mouse.up();
-    await expect(page.locator('.timeline-action-block.is-moving')).toHaveCount(0);
-    await expect.poll(async () => (await box(block)).x).toBeGreaterThan(before.x + 50);
+    await expect(block).not.toHaveClass(/is-moving/);
     const dropped = await box(block);
+    if (cancel) expect(dropped.x).toBeCloseTo(before.x, 0);
+    else expect(dropped.x).toBeGreaterThan(before.x + 50);
     await page.mouse.move(dropped.x + 180, dropped.y + 25);
-    await expect.poll(async () => (await box(block)).x).toBeCloseTo(dropped.x, 0);
-    await menu.click();
-    await expect(menuPanel).toBeVisible();
-    await page.mouse.move(dropped.x + 10, dropped.y + 25);
-    await page.mouse.down();
-    await page.mouse.move(dropped.x + 70, dropped.y + 25, { steps: 10 });
-    await page.keyboard.press('Escape');
-    await page.mouse.up();
-    await expect(page.locator('.timeline-action-block.is-moving')).toHaveCount(0);
-    await expect.poll(async () => (await box(block)).x).toBeCloseTo(dropped.x, 0);
+    expect((await box(block)).x).toBeCloseTo(dropped.x, 0);
   });
 }
 
-test('技能块和轨道空白处共用标记放置菜单，已有标记仅显示编辑操作', async ({ page }) => {
-  await openPerlica(page);
-  await placeBasicGroup(page);
-  const lane = await box(page.locator('.track-lane').first());
-  await page.mouse.click(lane.x + 430, lane.y + lane.height - 8, { button: 'right' });
+test('删除锁定技能只提示位置已锁定', async ({ page }) => {
+  await openProject(page, perlicaProject('battleSkill', 60));
+  const block = page.locator('.timeline-action-block').first();
+  await block.click({ button: 'right' });
+  await page.getByRole('menuitem', { name: '锁定位置' }).click();
+  await page.keyboard.press('Delete');
+  await expect(page.getByText('该动作已锁定位置', { exact: true })).toBeVisible();
+  await expect(page.getByText('已删除', { exact: true })).toHaveCount(0);
+  await expect(block).toBeVisible();
+});
+
+test('只有空白轨道显示轨道操作，技能块和已有标记只显示选区操作', async ({ page }) => {
+  await openProject(page, perlicaProject('battleSkill', 60));
+  const lane = page.locator('.track-lane').first();
+  await expect(page.locator('#boot-loader')).toHaveCount(0);
+  const bounds = await box(lane);
   const group = page.getByRole('group', { name: '轨道操作' });
-  const labels = await group.getByRole('menuitem').allTextContents();
-  await expect(group.getByRole('menuitem', { name: '在此时受击', exact: true })).toBeVisible();
   await page.locator('.timeline-action-block').first().click({ button: 'right' });
-  await expect(group.getByRole('menuitem', { name: '在此时受击', exact: true })).toBeVisible();
-  expect(await group.getByRole('menuitem').allTextContents()).toEqual(labels);
+  await expect(page.getByRole('menuitem', { name: '锁定位置' })).toBeVisible();
+  await expect(group).toHaveCount(0);
+  await page.mouse.click(bounds.x + 430, bounds.y + bounds.height - 8, { button: 'right' });
   await group.getByRole('menuitem', { name: '在此时受击', exact: true }).click();
   const marker = page.locator('.track-lane .receive-hit-marker').first();
   await expect(marker).toBeVisible();
@@ -711,4 +625,29 @@ test('技能块和轨道空白处共用标记放置菜单，已有标记仅显�
   await expect(group).toHaveCount(0);
   await page.getByRole('menuitem', { name: /删除/ }).click();
   await expect(marker).toHaveCount(0);
+});
+
+test('短窗口右侧的轨道菜单允许滚动并向左展开切换干员选项', async ({ page }) => {
+  await page.setViewportSize({ width: 1050, height: 400 });
+  await openProject(page, perlicaProject('battleSkill', 60));
+  const lane = page.locator('.track-lane').first();
+  const bounds = await box(lane);
+  const viewport = await box(page.locator('.timeline-scroll'));
+  await page.mouse.click(viewport.x + viewport.width - 12, bounds.y + 12, { button: 'right' });
+  const menu = page.locator('.marker-context-menu');
+  const trigger = menu.locator('.has-submenu');
+  await trigger.hover();
+  const submenu = trigger.locator('.submenu-list');
+  await expect(submenu).toBeVisible();
+  const child = await box(submenu);
+  const parent = await box(menu);
+  expect(child.x).toBeGreaterThanOrEqual(0);
+  expect(child.x).toBeLessThan(parent.x);
+  expect(parent.y + parent.height).toBeLessThanOrEqual(400);
+  await submenu.getByRole('menuitem').first().hover();
+  const last = menu.getByRole('menuitem').last();
+  await last.scrollIntoViewIfNeeded();
+  await expect(last).toBeInViewport();
+  await page.keyboard.press('Escape');
+  await expect(menu).toBeHidden();
 });

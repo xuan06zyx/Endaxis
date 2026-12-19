@@ -1,5 +1,5 @@
+import type { SkillSchedulePhase } from './combatInputRuntime';
 import type { AbilitySystemRuntime } from '../abilities/abilitySystemRuntime';
-import type { CombatInputExecution } from '../skills/combatInputExecution';
 import type {
   CombatSkillInput,
   ConsumableUseInput,
@@ -7,11 +7,11 @@ import type {
   ExternalCombatEventInput,
   ScheduledSkillInput,
 } from '../state/environmentState';
-import type { CombatSkillCastProgram } from './combatRuntimeAssembly';
+import type { CombatSkillCastProgram } from './combatRuntimeProgram';
 import type { RecordedAttackButtonChange } from '../skills/recordedAttackInput';
 import type { RecordedSkillButtonEvent } from '../skills/recordedSkillButtons';
 
-export interface CombatSkillInputPhase extends CombatInputExecution {
+export interface CombatSkillInputPhase extends SkillSchedulePhase {
   /** 在当前输入阶段查询原生槽位；不执行技能，也不改变运行状态。 */
   resolvePlayerInputSkill(
     input: ScheduledSkillInput,
@@ -21,12 +21,6 @@ export interface CombatSkillInputPhase extends CombatInputExecution {
     input: ScheduledSkillInput,
     actualFrame: number,
     skillProgram?: CombatSkillCastProgram,
-  ): boolean;
-  canContinue(previous: ScheduledSkillInput): boolean;
-  canPlanContinuation(
-    input: ScheduledSkillInput,
-    previous: ScheduledSkillInput,
-    mode: 'continuation' | 'compact',
   ): boolean;
 }
 

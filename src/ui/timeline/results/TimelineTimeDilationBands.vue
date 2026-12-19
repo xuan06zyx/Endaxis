@@ -1,60 +1,27 @@
 <script setup lang="ts">
+import { formatFrameSeconds } from '../timeFormatting';
+import type { TimelineAxis } from '../timelineGeometry';
 /** 悬停或选中来源技能时，在整个时间轴纵向显示其时间膨胀持续区间。 */
 import { computed } from 'vue';
-import { PROJECT_FPS } from '../../../core/project/schema';
 import type { TimelineTimeDilationBand } from '../../../core/projection/timelineDisplayTime';
-import { frameToTimelinePx } from '../timelineGeometry';
 
 const props = defineProps<{
   bands: readonly TimelineTimeDilationBand[];
-  sourceCastIds: ReadonlySet<string>;
-  prepFrames: number;
-  pxPerFrame: number;
+  isSourceHighlighted: (castId: string) => boolean;
+  axis: TimelineAxis;
   horizontalOffset: number;
-  prepEndFrame?: number;
-
-  prepExpanded: boolean;
 }>();
 
 const visibleBands = computed(() =>
   props.bands
-    .filter(band => band.sourceCastId !== undefined && props.sourceCastIds.has(band.sourceCastId))
+    .filter(band => band.sourceCastId !== undefined && props.isSourceHighlighted(band.sourceCastId))
     .map(band => ({
       ...band,
-      left:
-        props.horizontalOffset +
-        frameToTimelinePx(
-          band.startFrame,
-          props.prepFrames,
-          props.pxPerFrame,
-          props.prepExpanded,
-          props.prepEndFrame,
-        ),
-      width: Math.max(
-        1,
-        frameToTimelinePx(
-          band.endFrame,
-          props.prepFrames,
-          props.pxPerFrame,
-          props.prepExpanded,
-          props.prepEndFrame,
-        ) -
-          frameToTimelinePx(
-            band.startFrame,
-            props.prepFrames,
-            props.pxPerFrame,
-            props.prepExpanded,
-            props.prepEndFrame,
-          ),
-      ),
-      duration: formatDuration(band.endFrame - band.startFrame),
+      left: props.horizontalOffset + props.axis.x(band.startFrame),
+      width: Math.max(1, props.axis.x(band.endFrame) - props.axis.x(band.startFrame)),
+      duration: formatFrameSeconds(band.endFrame - band.startFrame, 'compact'),
     })),
 );
-
-function formatDuration(frames: number): string {
-  const seconds = frames / PROJECT_FPS;
-  return `${Number(seconds.toFixed(2))}s`;
-}
 </script>
 
 <template>
@@ -73,7 +40,6 @@ function formatDuration(frames: number): string {
 <style scoped>
 .time-dilation-bands {
   position: absolute;
-  z-index: 5;
   inset: 60px 0 0;
   overflow: hidden;
   pointer-events: none;
@@ -83,25 +49,44 @@ function formatDuration(frames: number): string {
   position: absolute;
   top: 0;
   bottom: 0;
-  box-sizing: border-box;
   display: flex;
   align-items: center;
   justify-content: center;
-  overflow: visible;
+}
+
+.time-dilation-band::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 5;
   border-inline: 1px dashed rgba(255, 255, 255, 0.2);
   background: rgba(0, 0, 0, 0.3);
   box-shadow: inset 0 0 20px rgba(0, 0, 0, 0.5);
-  animation: time-dilation-fade-in 0.2s ease-out;
 }
 
 .time-dilation-duration {
-  color: rgba(255, 255, 255, 0.4);
+  /* 只把读数放到轨道分隔线之上，色带仍在时间标记下方。 */
+  z-index: 41;
+  color: var(--ea-freeze-fg);
+  text-shadow: 0 0 2px var(--ea-bg);
   font:
-    700 10px/1 'Roboto Mono',
+    700 11px/1 'Roboto Mono',
     monospace;
   white-space: nowrap;
-  text-shadow: 0 0 4px rgba(0, 0, 0, 0.8);
   user-select: none;
+}
+
+html[data-theme='light'] .time-dilation-band::before {
+  border-inline-color: var(--ea-freeze-edge);
+  background: var(--ea-freeze-band);
+  box-shadow: none;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .time-dilation-band::before,
+  .time-dilation-duration {
+    animation: time-dilation-fade-in 0.2s ease-out;
+  }
 }
 
 @keyframes time-dilation-fade-in {

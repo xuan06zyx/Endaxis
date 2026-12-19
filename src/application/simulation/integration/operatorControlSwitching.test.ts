@@ -1,17 +1,18 @@
+import { createTestTrack } from '../../../core/project/fixtures/track';
 import { operatorOwner } from '../../../core/project/scenarioMarkers';
 import { expect, it } from 'vitest';
 import { createEmptyScenario } from '../../../core/project/createProject';
 import { gameDataRepository } from '../../../data/gameDataRepository';
 import { createScenarioSimulationService } from '../createScenarioSimulationService';
-import { projectSkillAvailabilityDiagnostics } from '../../../core/projection/skillAvailabilityDiagnostics';
+import { projectSkillDiagnostics } from '../../../core/projection/skillDiagnostics';
 
 it.each([
   ['track:0', 'Status/CantSwitchOutCenter'],
   ['track:1', 'Status/Ability/Skill/CantSwitchTocCenter'],
 ] as const)('录制切人被 %s 的标签严格拒绝，标签结束后新按压才能切入', (id, tag) => {
   const scenario = createControlSwitchScenario('laevatain');
-  const runtime =
-    createScenarioSimulationService(gameDataRepository).createBuildAttributeRuntime(scenario);
+  const { runtime } =
+    createScenarioSimulationService(gameDataRepository).initializeCombat(scenario);
   runtime.applyInitialInput({});
   const tags = runtime.stateGraph.operators.get(id)!.buffs!.entityTagCounts;
   tags.set(tag, 1);
@@ -33,7 +34,7 @@ it.each([
 ])('终结技按原生配置切换主控，即使关闭自动切人：%s', async (slug, skillKey) => {
   const scenario = createControlSwitchScenario(slug);
   const service = createScenarioSimulationService(gameDataRepository);
-  const runtime = service.createBuildAttributeRuntime(scenario);
+  const { runtime } = service.initializeCombat(scenario);
   const first = runtime.stateGraph.operators.get('track:0')!.ability;
   const second = runtime.stateGraph.operators.get('track:1')!.ability;
   first.comboOffsetTargetSkillKey = [...first.nativeSkillTypeBySkillId].find(
@@ -58,7 +59,12 @@ it.each([
   second.comboOffsetTargetSkillKey = [...second.nativeSkillTypeBySkillId].find(
     ([, type]) => type === 'attack',
   )![0];
-  runtime.tryStartPlayerInput('track:1', skillKey, 'ultimate:1', 'ultimate');
+  runtime.tryStartPlayerInput({
+    operatorId: 'track:1',
+    skillId: skillKey,
+    castId: 'ultimate:1',
+    action: 'ultimate',
+  });
   expect(runtime.stateGraph.inputs.control.get('track:1')).toBe(true);
   expect(runtime.stateGraph.inputs.control.get('track:0')).toBe(false);
   expect(first.comboOffsetTargetSkillKey).toBeNull();
@@ -72,22 +78,9 @@ function createControlSwitchScenario(slug: string) {
   const scenario = createEmptyScenario('control-switch', 'control-switch');
   scenario.battle.automaticControlSwitches = false;
   for (let i = 0; i < 2; i++)
-    scenario.tracks[i] = {
-      id: `track:${i}`,
-      operator: {
-        operatorSlug: i === 0 ? 'perlica' : slug,
-        level: 90,
-        promoted: true,
-        potential: 0,
-        trustLevel: 4,
-        skillLevels: { basicAttack: 12, battleSkill: 12, comboSkill: 12, ultimate: 12 },
-        talentStates: {},
-      },
-      weapon: null,
-      gears: { armor: null, gloves: null, accessory1: null, accessory2: null },
+    scenario.tracks[i] = createTestTrack(`track:${i}`, i === 0 ? 'perlica' : slug, {
       initialState: { ultimateEnergy: 1000, maxUltimateEnergyOverride: 1000 },
-      skillCasts: [],
-    };
+    });
   return scenario;
 }
 
@@ -96,8 +89,8 @@ it.each(['manual', 'automatic', 'skill'] as const)(
   kind => {
     const scenario = createControlSwitchScenario('laevatain');
     scenario.battle.automaticControlSwitches = kind === 'automatic';
-    const runtime =
-      createScenarioSimulationService(gameDataRepository).createBuildAttributeRuntime(scenario);
+    const { runtime } =
+      createScenarioSimulationService(gameDataRepository).initializeCombat(scenario);
     runtime.applyInitialInput({});
     runtime.stateGraph.operators
       .get('track:0')!
@@ -108,12 +101,12 @@ it.each(['manual', 'automatic', 'skill'] as const)(
     if (kind === 'manual') runtime.advanceInputFrame({ controlledOperatorId: 'track:1' });
     else
       expect(
-        runtime.tryStartPlayerInput(
-          'track:1',
-          kind === 'skill' ? 'chr_0016_laevat_ultimate_skill' : 'chr_0016_laevat_attack1',
-          'cast:switch',
-          kind === 'skill' ? 'ultimate' : 'basicAttack',
-        ),
+        runtime.tryStartPlayerInput({
+          operatorId: 'track:1',
+          skillId: kind === 'skill' ? 'chr_0016_laevat_ultimate_skill' : 'chr_0016_laevat_attack1',
+          castId: 'cast:switch',
+          action: kind === 'skill' ? 'ultimate' : 'basicAttack',
+        }),
       ).toBe(true);
     expect(runtime.stateGraph.inputs.control.get('track:1')).toBe(true);
     expect(runtime.stateGraph.inputs.control.get('track:0')).toBe(false);
@@ -133,12 +126,12 @@ it.each(['manual', 'automatic', 'skill'] as const)(
     ).toBe(true);
     if (kind !== 'manual') {
       expect(warnings.every(entry => entry.data?.castId === 'cast:switch')).toBe(true);
-      expect(projectSkillAvailabilityDiagnostics(warnings)[0]?.reasons).toEqual(
+      expect(projectSkillDiagnostics(warnings).availabilityDiagnostics[0]?.reasons).toEqual(
         kind === 'skill'
           ? ['controlSwitchInUnavailable']
           : ['controlSwitchOutUnavailable', 'controlSwitchInUnavailable'],
       );
-    } else expect(projectSkillAvailabilityDiagnostics(warnings)).toEqual([]);
+    } else expect(projectSkillDiagnostics(warnings).availabilityDiagnostics).toEqual([]);
     const count = warnings.length;
     runtime.advanceInputFrame({ controlledOperatorId: 'track:1' });
     expect(
@@ -208,11 +201,16 @@ it.each([
 ] as const)('普攻接续检查：切换=%s，保留技能=%s', (mode, keepSkill, mismatched) => {
   const scenario = createControlSwitchScenario('laevatain');
   scenario.battle.automaticControlSwitches = mode === 'automatic';
-  const runtime =
-    createScenarioSimulationService(gameDataRepository).createBuildAttributeRuntime(scenario);
+  const { runtime } =
+    createScenarioSimulationService(gameDataRepository).initializeCombat(scenario);
   runtime.applyInitialInput({});
   expect(
-    runtime.tryStartPlayerInput('track:0', 'chr_0004_pelica_attack1', 'a1', 'basicAttack'),
+    runtime.tryStartPlayerInput({
+      operatorId: 'track:0',
+      skillId: 'chr_0004_pelica_attack1',
+      castId: 'a1',
+      action: 'basicAttack',
+    }),
   ).toBe(true);
   for (let frame = 0; frame < 10; frame++) runtime.advanceInputFrame({});
   expect(runtime.stateGraph.operators.get('track:0')!.ability.comboOffsetTargetSkillKey).toBe(
@@ -229,7 +227,12 @@ it.each([
     expect(runtime.stateGraph.operators.get('track:1')!.center.switchReadyFrame).toBe(
       keepSkill ? null : runtime.clock.frame + 30,
     );
-  runtime.tryStartPlayerInput('track:0', 'chr_0004_pelica_attack2', 'a2', 'basicAttack');
+  runtime.tryStartPlayerInput({
+    operatorId: 'track:0',
+    skillId: 'chr_0004_pelica_attack2',
+    castId: 'a2',
+    action: 'basicAttack',
+  });
   const interrupted = runtime.receipt.entries.find(
     entry =>
       entry.event === 'SkillInterrupted' &&

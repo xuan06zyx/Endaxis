@@ -14,7 +14,7 @@ import {
   projectAuraParameters,
   projectAuraTargets,
 } from '../actions/combatActionLeafProjection.ts';
-import { imageRefFromPath } from '../publication/imageResources.ts';
+import { imageRefFromPath } from '../../../../../src/core/game-data/imageCatalog.ts';
 import { isPresentationOnlyActionSequence } from '../skills/skillPresentationTargets.ts';
 import { simplifyNativeSequences } from '../optimization/nativeSequenceOptimization.ts';
 import { projectGameplayTags } from '../combatProjectionCommon.ts';
@@ -89,8 +89,24 @@ import {
   compareKnownNumbers,
   isStaticControlledOperatorWrite,
   isStaticZeroSpacePointWrite,
-  propagateGuaranteedSingletonZeroSpaceFacts,
+  singletonTargetsBeforeTimeline,
 } from '../optimization/targetGroupCardinalityAnalysis.ts';
+
+type BuffPhase = keyof NonNullable<CompiledBuffDefinitionSource['lifecycleSequences']>;
+
+// 原生按事件分派。启用时总是先执行 OnBuffEnable，再启动 DuringBuffEnable，和资源里的排列顺序无关。
+const BUFF_PHASES = new Map<string | number, BuffPhase>([
+  ['OnBuffStart', 'start'],
+  ['OnBuffEnable', 'enable'],
+  ['DuringBuffEnable', 'duringEnable'],
+  ['OnBuffTrigger', 'trigger'],
+  ['OnBuffEnhanceChanged', 'enhanceChanged'],
+  ['OnBuffFinish', 'finish'],
+  ['OnBuffDispelled', 'dispelled'],
+  ['OnBuffReleased', 'release'],
+  ['OnBuffBeforeTryEnhanced', 'beforeEnhance'],
+  ['OnBuffAfterTryEnhanced', 'afterEnhance'],
+]);
 
 // Start/Enable 没有外部能力事件，Source 是创建者，Target/InputTarget 是持有者。
 // 生命周期执行器以 Buff 来源绑定 caster；不能从不存在的 event 中读取来源或目标。
@@ -198,15 +214,7 @@ export function compileBuffRuntimeDefinitionSource(
       `unsupported Buff payloads: ${source.unsupportedPayloads.map(item => item.field).join(', ')}`,
     );
   }
-  const startSequences: CompiledBuffSequenceSource[] = [];
-  const enableSequences: CompiledBuffSequenceSource[] = [];
-  const triggerSequences: CompiledBuffSequenceSource[] = [];
-  const enhanceChangedSequences: CompiledBuffSequenceSource[] = [];
-  const afterEnhanceSequences: CompiledBuffSequenceSource[] = [];
-  const beforeEnhanceSequences: CompiledBuffSequenceSource[] = [];
-  const finishSequences: CompiledBuffSequenceSource[] = [];
-  const dispelledSequences: CompiledBuffSequenceSource[] = [];
-  const releaseSequences: CompiledBuffSequenceSource[] = [];
+  const sequencesByPhase: Partial<Record<BuffPhase, CompiledBuffSequenceSource[]>> = {};
   const timelineActions = buffShowsTimelineActions(source) ? source.graph.timelineActions : [];
   const allSequences = [
     ...timelineActions.map(item => item.sequence),
@@ -283,66 +291,16 @@ export function compileBuffRuntimeDefinitionSource(
       )
       .map(([key]) => key),
   ]);
-  const guaranteedSingletonZeroSpaceTargetGroupKeysByTimeline = timelineActions.map(
-    () => new Set<string>(),
-  );
-  let guaranteedSingletonZeroSpaceTargetGroupKeys = new Set(
+  const singletonTargetsByTimeline = singletonTargetsBeforeTimeline(
+    timelineActions,
     contextOverrides.guaranteedSingletonZeroSpaceTargetGroupKeys ?? [],
+    {
+      atMostOneZeroSpaceKeys: atMostOneZeroSpaceTargetGroupKeys,
+      isSingleEnemyWrite: isStaticSingleEnemyTargetGroup,
+    },
   );
-  const orderedTimelineIndexes = timelineActions
-    .map((timeline, timelineIndex) => ({ timeline, timelineIndex }))
-    .sort(
-      (left, right) =>
-        left.timeline.startFrame - right.timeline.startFrame ||
-        left.timelineIndex - right.timelineIndex,
-    );
-  for (const { timeline, timelineIndex } of orderedTimelineIndexes) {
-    guaranteedSingletonZeroSpaceTargetGroupKeysByTimeline[timelineIndex] = new Set(
-      guaranteedSingletonZeroSpaceTargetGroupKeys,
-    );
-    if (timeline.sequence.onlyExecuteWhenSourceIsGuard) continue;
-    const sequence = timeline.sequence.onlyExecuteWhenSourceIsMainCharacter
-      ? { ...timeline.sequence, onlyExecuteWhenSourceIsMainCharacter: false }
-      : timeline.sequence;
-    guaranteedSingletonZeroSpaceTargetGroupKeys = propagateGuaranteedSingletonZeroSpaceFacts(
-      sequence,
-      guaranteedSingletonZeroSpaceTargetGroupKeys,
-      {
-        atMostOneZeroSpaceKeys: atMostOneZeroSpaceTargetGroupKeys,
-        compareKnownNumbers,
-        writeProducesSingleton: (write, state) => {
-          if (
-            isStaticSingleEnemyTargetGroup(write) ||
-            isStaticZeroSpacePointWrite(write) ||
-            isStaticControlledOperatorWrite(write)
-          ) {
-            return true;
-          }
-          const input = write.inputTargets[0];
-          return (
-            write.producerType === 'PickTargetAction' &&
-            write.inputTargets.length === 1 &&
-            input?.targetSource === 'Context' &&
-            state.has(input.targetGroupKey) &&
-            input.finderType === null &&
-            input.validatorTypes.length === 0 &&
-            input.postProcessorTypes.length === 0 &&
-            input.priorityFilters.length === 0 &&
-            input.shuffleTargets.length === 0 &&
-            input.distanceValidators.length === 0 &&
-            input.finderSpawnedObjectType === null &&
-            input.validatorTagQueries.length === 0 &&
-            write.pickIndexBlackboardKey === null &&
-            write.pickIndexValue === 0
-          );
-        },
-      },
-    );
-  }
   const combatInvisibleRandomBlackboardKeys = collectCombatInvisibleRandomKeys(
-    allSequences.map(sequence =>
-      simplifyNativeSequences(sequence, contextOverrides.isBlackboardKeyUnusedByExternalResources),
-    ),
+    allSequences,
     key => contextOverrides.isBlackboardKeyUnusedByExternalResources?.(key) === true,
   );
   const combatInvisiblePresentationBlackboardKeys =
@@ -430,8 +388,7 @@ export function compileBuffRuntimeDefinitionSource(
       ...BUFF_LIFECYCLE_CONTEXT,
       abilityEntityQueries,
       ...projectionContextOverrides,
-      guaranteedSingletonZeroSpaceTargetGroupKeys:
-        guaranteedSingletonZeroSpaceTargetGroupKeysByTimeline[timelineIndex],
+      guaranteedSingletonZeroSpaceTargetGroupKeys: singletonTargetsByTimeline[timelineIndex],
       timelineRange: { startFrame: timeline.startFrame, endFrame: timeline.endFrame },
     };
     const sequence = compileLinearSequence(
@@ -445,29 +402,8 @@ export function compileBuffRuntimeDefinitionSource(
       : [{ startFrame: timeline.startFrame, endFrame: timeline.endFrame, sequence }];
   });
   for (const event of source.graph.buffEvents) {
-    const target =
-      event.event === 'OnBuffStart'
-        ? startSequences
-        : event.event === 'OnBuffEnable'
-          ? enableSequences
-          : event.event === 'DuringBuffEnable'
-            ? enableSequences
-            : event.event === 'OnBuffTrigger'
-              ? triggerSequences
-              : event.event === 'OnBuffEnhanceChanged'
-                ? enhanceChangedSequences
-                : event.event === 'OnBuffBeforeTryEnhanced'
-                  ? beforeEnhanceSequences
-                  : event.event === 'OnBuffAfterTryEnhanced'
-                    ? afterEnhanceSequences
-                    : event.event === 'OnBuffDispelled'
-                      ? dispelledSequences
-                      : event.event === 'OnBuffFinish'
-                        ? finishSequences
-                        : event.event === 'OnBuffReleased'
-                          ? releaseSequences
-                          : null;
-    if (target === null) {
+    const phase = BUFF_PHASES.get(event.event);
+    if (phase === undefined) {
       const isTrainingOnlyInterruptedEvent =
         event.event === 'OnBuffFinishedEarlyInterrupted' &&
         event.actions
@@ -501,8 +437,14 @@ export function compileBuffRuntimeDefinitionSource(
             : { ...BUFF_ACTION_CONTEXT, abilityEntityQueries, ...projectionContextOverrides },
         extensions,
       );
-      if (compiled.$sequence !== null) target.push(compiled);
+      if (compiled.$sequence !== null) (sequencesByPhase[phase] ??= []).push(compiled);
     }
+  }
+  // 字段按事件顺序输出，同一事件的多个动作保留配置顺序。
+  const lifecycleSequences: typeof sequencesByPhase = {};
+  for (const phase of BUFF_PHASES.values()) {
+    const sequences = sequencesByPhase[phase];
+    if (sequences) lifecycleSequences[phase] = sequences;
   }
   const effectiveOmittedAbilityEvents = new Set(omittedAbilityEvents);
   // 固定场景不会遣返队伍；唯一敌人也没有部件模型或部件禁用入口。两者只执行关联实体
@@ -721,33 +663,7 @@ export function compileBuffRuntimeDefinitionSource(
     ...compileBuffPoiseModifiers(source, projectionContextOverrides),
     ...compileBuffShields(source),
     ...(scheduledSequences.length === 0 ? {} : { scheduledSequences }),
-    ...(startSequences.length === 0 &&
-    enableSequences.length === 0 &&
-    triggerSequences.length === 0 &&
-    enhanceChangedSequences.length === 0 &&
-    afterEnhanceSequences.length === 0 &&
-    beforeEnhanceSequences.length === 0 &&
-    dispelledSequences.length === 0 &&
-    releaseSequences.length === 0 &&
-    finishSequences.length === 0
-      ? {}
-      : {
-          lifecycleSequences: {
-            ...(startSequences.length === 0 ? {} : { start: startSequences }),
-            ...(enableSequences.length === 0 ? {} : { enable: enableSequences }),
-            ...(triggerSequences.length === 0 ? {} : { trigger: triggerSequences }),
-            ...(enhanceChangedSequences.length === 0
-              ? {}
-              : { enhanceChanged: enhanceChangedSequences }),
-            ...(finishSequences.length === 0 ? {} : { finish: finishSequences }),
-            ...(dispelledSequences.length === 0 ? {} : { dispelled: dispelledSequences }),
-            ...(releaseSequences.length === 0 ? {} : { release: releaseSequences }),
-            ...(beforeEnhanceSequences.length === 0
-              ? {}
-              : { beforeEnhance: beforeEnhanceSequences }),
-            ...(afterEnhanceSequences.length === 0 ? {} : { afterEnhance: afterEnhanceSequences }),
-          },
-        }),
+    ...(Object.keys(lifecycleSequences).length === 0 ? {} : { lifecycleSequences }),
     ...(abilityEventResponses.length === 0 ? {} : { abilityEventResponses }),
     ...(igniteEventResponses.length === 0 ? {} : { igniteEventResponses }),
   };
@@ -1021,7 +937,11 @@ export function compileCombatActionSequenceSource(
   visualOnlyIds: ReadonlySet<string> = new Set(),
   extensions: CombatActionProjectionExtensionsSource = {},
 ): CompiledBuffSequenceSource {
-  return compileLinearSequence(source, visualOnlyIds, context, extensions);
+  const simplified = simplifyNativeSequences(
+    source,
+    context.isBlackboardKeyUnusedByExternalResources,
+  );
+  return compileLinearSequence(simplified, visualOnlyIds, context, extensions);
 }
 
 /** 连携等调用方消费整个序列的布尔结果；即使尾条件不写黑板，也不能删除。 */
@@ -1037,15 +957,11 @@ export function compileCombatConditionSequenceSource(
 }
 
 function compileLinearSequence(
-  inputSource: NativeSequenceSource<KnownNativeActionLeafSource>,
+  source: NativeSequenceSource<KnownNativeActionLeafSource>,
   visualOnlyIds: ReadonlySet<string>,
   context: CombatActionProjectionContextSource,
   extensions: CombatActionProjectionExtensionsSource = {},
 ): CompiledBuffSequenceSource {
-  const source = simplifyNativeSequences(
-    inputSource,
-    context.isBlackboardKeyUnusedByExternalResources,
-  );
   assertSpatialContextWriteIsolation(source);
   if (
     (source.onlyExecuteWhenSourceIsMainCharacter || source.onlyExecuteWhenSourceIsGuard) &&
@@ -1115,7 +1031,7 @@ function leafActionReadsContextKey(leaf: KnownNativeActionLeafSource, key: strin
   if (leaf.family === 'spatial' && leaf.action.kind === 'teleportPositionSelection') {
     return JSON.stringify({ ...leaf.action, outputContextKey: '' }).includes(JSON.stringify(key));
   }
-  return JSON.stringify('action' in leaf ? leaf.action : leaf).includes(JSON.stringify(key));
+  return JSON.stringify(leaf.action).includes(JSON.stringify(key));
 }
 
 function createBuffSequenceProjection(
@@ -1257,6 +1173,15 @@ function createBuffSequenceProjection(
       node.body.value.action.kind !== 'auraReference'
     ) {
       const aura = node.body.value.action;
+      if (
+        aura.kind === 'globalPartyAura' &&
+        aura.buffs.length > 0 &&
+        aura.buffs.every(entry => visualOnlyIds.has(entry.buffId)) &&
+        aura.actionOnEnter.actions.length === 0 &&
+        aura.actionOnExit.actions.length === 0
+      ) {
+        return { steps: [], state: partyTargetGroups };
+      }
       const callbackContext: CombatActionProjectionContextSource = {
         ...context,
         actionTargetTarget: aura.target === 'enemy' ? 'enemy' : 'currentOperator',

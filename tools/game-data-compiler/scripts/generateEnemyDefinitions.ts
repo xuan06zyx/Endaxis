@@ -1,3 +1,4 @@
+import { isMain } from './cli.ts';
 import { readGameplayTagPaths } from './readGameplayTagPaths.ts';
 import {
   projectEnemyAttributeModifier,
@@ -14,10 +15,9 @@ import type {
   EnemyWeaknessBreakOption,
 } from '../../../packages/game-data-contract/src/enemies.ts';
 import { compileEnemyWeaknessBreakOptions } from '../src/domains/enemy/weaknessBreakOptions.ts';
-import { imageRefFromPath } from '../src/compiler/publication/imageResources.ts';
+import { imageRefFromPath } from '../../../src/core/game-data/imageCatalog.ts';
 import { readFile, mkdir, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { format, resolveConfig } from 'prettier';
 import { ENEMY_LEVELS } from '../../../packages/game-data-contract/src/enemies.ts';
 import { generateEnemyStageCatalog } from './generateEnemyStageCatalog.ts';
@@ -625,7 +625,7 @@ function parseArguments(values: readonly string[]): Arguments {
   };
 }
 
-if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
+if (isMain(import.meta.url)) {
   console.log(
     JSON.stringify(await generateEnemyDefinitions(parseArguments(process.argv.slice(2)))),
   );

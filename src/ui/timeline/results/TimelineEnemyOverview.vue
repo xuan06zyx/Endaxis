@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import type { TimelineAxis } from '../timelineGeometry';
+import { useTimelineEditorAccess } from '@/ui/timeline/timelineEditorAccess';
 import {
   useKeyboardShortcutScope,
   isKeyboardShortcutIsolationTarget,
@@ -7,24 +9,22 @@ import TimelineStatusIcon from './TimelineStatusIcon.vue';
 import TimelinePointerTooltip from './TimelinePointerTooltip.vue';
 import TimelineStatusDuration from './TimelineStatusDuration.vue';
 import TimelineMonitorGrid from './TimelineMonitorGrid.vue';
-import type { EnemyTargetSelection } from '../../../core/combat/enemies/enemyTargetSelection';
-import { projectEnemyMainTargetSegments } from './enemyMainTargetSegments';
+import type { EnemyTimeline } from './enemyTimelines';
 import { layoutEnemyLifecycleMarkers } from './enemyLifecycleMarkerLayout';
 import { computed, ref, nextTick, onMounted, onBeforeUnmount, watch } from 'vue';
 import { ENEMY_STATUS_CONTENT_TOP, enemyStatusRowSize } from './monitorSectionMinimums';
-import { projectPoiseBrokenSegments } from '../../../core/projection/poiseCurves';
 import EnemyLifecycleTrack from './EnemyLifecycleTrack.vue';
 import type { EnemyLifecycleDocument } from '../../../core/project/schema';
 import { useI18n } from 'vue-i18n';
-import { useInteractionSession } from '../../interaction/interactionSessionContext';
-import { usePopoverInteractionBoundary } from '../../interaction/usePopoverInteractionBoundary';
 import { EaButton, EaCloseIcon, EaPlusIcon } from '../../../design-system';
-import TimelineMenuActionIcon from '../interaction/TimelineMenuActionIcon.vue';
+import TimelineMenuButton from '../interaction/TimelineMenuButton.vue';
+import TimelineMenuAction from '../interaction/TimelineMenuAction.vue';
 import TimelineContextMenuPortal from '../interaction/TimelineContextMenuPortal.vue';
-import type { CombatReceiptEntry } from '../../../core/combat/receipt/combatReceipt';
 import type { EnemyHealthCurve } from '../../../core/projection/enemyHealthCurves';
 import EnemyHealthMiniCurve from './EnemyHealthMiniCurve.vue';
 import { ArrowRight, MoreFilled } from '@element-plus/icons-vue';
+
+const { scenarioReadOnly } = useTimelineEditorAccess();
 
 const HEALTH_CURVE_HEIGHT = 16;
 
@@ -39,31 +39,19 @@ const props = defineProps<{
   targetSwitches?: readonly { id: string; frame: number; targetId: string }[];
   selectedId: string;
   healthCurve?: EnemyHealthCurve | null;
-  entries: readonly CombatReceiptEntry[];
-  publishedTargetSelection: EnemyTargetSelection;
-  publishedInitialFrame: number;
-  publishedEndFrame: number;
+  timelines: ReadonlyMap<string, EnemyTimeline> | null;
   endFrame: number;
   initialFrame: number;
   minimumEditableFrame: number;
   automaticDeath: boolean;
-  framePx: (frame: number) => number;
-  pxFrame: (px: number) => number;
-  scrollLeft?: number;
-  scrollState?: { readonly left: { readonly value: number } };
   snapFrames: number;
   headerWidth: number;
   timelineWidth: number;
   durationFrames: number;
-  prepFrames: number;
-  prepEndFrame: number;
-  prepExpanded: boolean;
-  pxPerFrame: number;
-  readOnly: boolean;
+  axis: TimelineAxis;
   canPaste?: boolean;
   statusLanes: (id: string) => number;
 }>();
-const currentScrollLeft = computed(() => props.scrollState?.left.value ?? props.scrollLeft ?? 0);
 const emit = defineEmits<{
   add: [];
   copy: [id: string];
@@ -78,32 +66,12 @@ const emit = defineEmits<{
   updateLifecycle: [id: string, value: EnemyLifecycleDocument];
 }>();
 const menu = ref<{ x: number; y: number; enemyId?: string }>();
-const menuElement = ref<HTMLElement>();
-usePopoverInteractionBoundary(
-  useInteractionSession(),
-  () => !!menu.value,
-  () => {
-    menu.value = undefined;
-  },
-);
-async function openMenu(event: MouseEvent, enemyId?: string) {
+function openMenu(event: MouseEvent, enemyId?: string) {
   menu.value = { x: event.clientX, y: event.clientY, enemyId };
-  await nextTick();
-  const rect = menuElement.value?.getBoundingClientRect();
-  if (rect && menu.value)
-    menu.value = {
-      ...menu.value,
-      x: Math.max(0, Math.min(event.clientX, window.innerWidth - rect.width - 4)),
-      y: Math.max(0, Math.min(event.clientY, window.innerHeight - rect.height - 4)),
-    };
-}
-function closeOutside(event: PointerEvent) {
-  if (event.target instanceof Node && !menuElement.value?.contains(event.target))
-    menu.value = undefined;
 }
 function addEnemy() {
   menu.value = undefined;
-  if (!props.readOnly) emit('add');
+  if (!scenarioReadOnly.value) emit('add');
 }
 function openMenuDetail() {
   const id = menu.value?.enemyId;
@@ -117,7 +85,7 @@ function finishDrag() {
   dropTarget.value = undefined;
 }
 function beginDrag(event: DragEvent, id: string) {
-  if (props.readOnly) {
+  if (scenarioReadOnly.value) {
     event.preventDefault();
     return;
   }
@@ -128,7 +96,7 @@ function beginDrag(event: DragEvent, id: string) {
   }
 }
 function previewDrop(event: DragEvent, id: string, axis: 'x' | 'y' = 'y') {
-  if (!draggedRow.value || props.readOnly) return;
+  if (!draggedRow.value || scenarioReadOnly.value) return;
   event.preventDefault();
   if (id === draggedRow.value) {
     dropTarget.value = undefined;
@@ -152,7 +120,7 @@ function leaveRow(event: DragEvent) {
     dropTarget.value = undefined;
 }
 function dropRow() {
-  if (!props.readOnly && draggedRow.value && dropTarget.value) {
+  if (!scenarioReadOnly.value && draggedRow.value && dropTarget.value) {
     const remaining = props.enemies.filter(enemy => enemy.id !== draggedRow.value);
     const index = remaining.findIndex(enemy => enemy.id === dropTarget.value!.id);
     if (index >= 0)
@@ -216,11 +184,11 @@ function copyEnemy(id = menu.value?.enemyId ?? props.selectedId) {
 function removeMenuEnemy() {
   const id = menu.value?.enemyId;
   menu.value = undefined;
-  if (id && !props.readOnly && props.enemies.length > 1) emit('remove', id);
+  if (id && !scenarioReadOnly.value && props.enemies.length > 1) emit('remove', id);
 }
 function pasteEnemy() {
   menu.value = undefined;
-  if (!props.readOnly && props.canPaste) emit('paste', pasteBeforeId.value);
+  if (!scenarioReadOnly.value && props.canPaste) emit('paste', pasteBeforeId.value);
 }
 function ownFocus(event: PointerEvent) {
   if (!isKeyboardShortcutIsolationTarget(event.target)) root.value?.focus({ preventScroll: true });
@@ -257,7 +225,6 @@ useKeyboardShortcutScope({
 const height = ref(0);
 let observer: ResizeObserver | undefined;
 onMounted(() => {
-  window.addEventListener('pointerdown', closeOutside, true);
   window.addEventListener('blur', finishDrag);
   if (!root.value) return;
   height.value = root.value.clientHeight;
@@ -269,7 +236,6 @@ onMounted(() => {
 });
 onBeforeUnmount(() => {
   observer?.disconnect();
-  window.removeEventListener('pointerdown', closeOutside, true);
   window.removeEventListener('blur', finishDrag);
 });
 const iconSize = computed(() =>
@@ -296,63 +262,26 @@ const iconSize = computed(() =>
   ),
 );
 const rowPitch = computed(() => iconSize.value + 4);
-const mainTargetSegments = computed(() =>
-  projectEnemyMainTargetSegments(
-    props.entries,
-    props.publishedTargetSelection,
-    props.publishedInitialFrame,
-    props.publishedEndFrame,
-  ),
-);
 const rows = computed(() =>
   props.enemies.map(enemy => {
-    const segments: { start: number; end: number; present: boolean }[] = [];
-    let start: number | undefined;
-    let present = false;
-    let death: number | undefined;
-    for (const entry of props.entries) {
-      if (
-        entry.event !== 'EnemyLifecycleChanged' ||
-        entry.targetId !== enemy.id ||
-        entry.frame > props.publishedEndFrame
-      )
-        continue;
-      if (start !== undefined && entry.frame > start)
-        segments.push({ start, end: entry.frame, present });
-      if (entry.data?.current === 'dead') {
-        death = entry.frame;
-        start = undefined;
-        break;
-      }
-      start = entry.frame;
-      present = entry.data?.current === 'present';
-    }
-    if (start !== undefined && props.publishedEndFrame > start)
-      segments.push({ start, end: props.publishedEndFrame, present });
-    const projectedSegments = segments
-      .flatMap(segment =>
-        mainTargetSegments.value.map(target => ({
-          ...segment,
-          start: Math.max(props.initialFrame, segment.start, target.start),
-          end: Math.min(props.endFrame, segment.end, target.end),
-          mainTarget: target.targetId === enemy.id,
-        })),
-      )
-      .filter(segment => segment.end > segment.start);
-    const mergedSegments: typeof projectedSegments = [];
-    for (const segment of projectedSegments) {
-      const previous = mergedSegments.at(-1);
-      if (
-        previous?.end === segment.start &&
-        previous.present === segment.present &&
-        previous.mainTarget === segment.mainTarget
-      )
-        previous.end = segment.end;
-      else mergedSegments.push(segment);
-    }
+    const timeline = props.timelines?.get(enemy.id);
+    const death = timeline?.death;
+    const first = timeline?.segments[0]?.start;
+    const segments = (timeline?.segments ?? [])
+      .map(segment => ({
+        ...segment,
+        start: Math.max(props.initialFrame, segment.start),
+        end: Math.min(props.endFrame, segment.end),
+        label: [
+          enemy.name,
+          t(segment.present ? 'timeline.enemies.present' : 'timeline.enemies.absent'),
+          ...(segment.mainTarget ? [t('timeline.enemies.mainTarget')] : []),
+        ].join(' · '),
+      }))
+      .filter(s => s.end > s.start);
     const healthCurve = enemy.id === props.selectedId ? props.healthCurve : null;
-    const healthStartFrame = Math.max(props.initialFrame, segments[0]?.start ?? props.endFrame);
-    const healthEndFrame = Math.min(props.endFrame, props.publishedEndFrame, death ?? Infinity);
+    const healthStartFrame = Math.max(props.initialFrame, first ?? props.endFrame);
+    const healthEndFrame = segments.at(-1)?.end ?? healthStartFrame;
     const healthHeight =
       enemy.id === props.selectedId && healthCurve && healthEndFrame > healthStartFrame
         ? HEALTH_CURVE_HEIGHT
@@ -365,31 +294,19 @@ const rows = computed(() =>
       healthHeight,
       markerLayout: layoutEnemyLifecycleMarkers(
         enemy.lifecycle,
-        segments[0]?.start ?? props.initialFrame,
+        first ?? props.initialFrame,
         props.automaticDeath,
         death,
         iconSize.value,
       ),
-      spawnFrame: enemy.lifecycle?.spawnFrame ?? segments[0]?.start ?? props.initialFrame,
-      segments: mergedSegments,
+      spawnFrame: enemy.lifecycle?.spawnFrame ?? first ?? props.initialFrame,
+      segments,
       death,
-      statusClipStart: props.framePx(
-        Math.max(props.initialFrame, segments[0]?.start ?? props.endFrame),
-      ),
-      statusClipEnd: props.framePx(
-        Math.max(props.initialFrame, segments[0]?.start ?? props.endFrame, death ?? props.endFrame),
-      ),
-      broken: projectPoiseBrokenSegments(
-        props.entries,
-        Math.max(0, props.publishedEndFrame),
-        enemy.id,
-      )
+      statusClipStart: props.axis.x(healthStartFrame),
+      statusClipEnd: props.axis.x(Math.max(healthStartFrame, death ?? props.endFrame)),
+      broken: (timeline?.broken ?? [])
         .map(segment => ({
-          startFrame: Math.max(
-            props.initialFrame,
-            segments[0]?.start ?? props.endFrame,
-            segment.startFrame,
-          ),
+          startFrame: Math.max(healthStartFrame, segment.startFrame),
           endFrame: Math.min(death ?? props.endFrame, segment.endFrame),
         }))
         .filter(segment => segment.endFrame > segment.startFrame),
@@ -415,12 +332,8 @@ const rows = computed(() =>
     <TimelineMonitorGrid
       :width="headerWidth + timelineWidth"
       :duration-frames="durationFrames"
-      :prep-frames="prepFrames"
-      :prep-end-frame="prepEndFrame"
-      :prep-expanded="prepExpanded"
-      :px-per-frame="pxPerFrame"
+      :axis="axis"
       :track-header-width="headerWidth"
-      :scroll-left="currentScrollLeft"
     />
     <header>
       <span>{{ t('timeline.enemies.title') }}</span>
@@ -430,7 +343,7 @@ const rows = computed(() =>
         size="sm"
         icon-only
         class="enemy-overview__add"
-        :disabled="readOnly"
+        :disabled="scenarioReadOnly"
         :title="t('timeline.enemies.add')"
         :aria-label="t('timeline.enemies.add')"
         @click.stop="addEnemy"
@@ -438,65 +351,37 @@ const rows = computed(() =>
         <EaPlusIcon />
       </EaButton>
     </header>
-    <TimelineContextMenuPortal>
-      <div
-        v-if="menu"
-        ref="menuElement"
-        class="enemy-overview-menu timeline-context-menu"
-        :style="{ left: menu.x + 'px', top: menu.y + 'px' }"
-        @pointerdown.stop
-        @contextmenu.prevent
-      >
-        <div class="menu-header">
+    <TimelineContextMenuPortal
+      class="enemy-overview-menu"
+      :position="menu"
+      @close="menu = undefined"
+    >
+      <template v-if="menu"
+        ><div class="menu-header">
           {{ menuTitle }}
         </div>
-        <EaButton
-          v-if="menu.enemyId"
-          class="menu-item"
-          variant="ghost"
-          size="sm"
-          @click="openMenuDetail"
-        >
+        <TimelineMenuButton v-if="menu.enemyId" @click="openMenuDetail">
           <span class="menu-icon" aria-hidden="true"><ArrowRight /></span>
           <span>{{ t('timeline.enemies.openDetail') }}</span>
-        </EaButton>
-        <EaButton
-          v-if="!menu.enemyId"
-          class="menu-item"
-          variant="ghost"
-          size="sm"
-          :disabled="readOnly"
-          @click="addEnemy"
-        >
+        </TimelineMenuButton>
+        <TimelineMenuButton v-if="!menu.enemyId" :disabled="scenarioReadOnly" @click="addEnemy">
           <span class="menu-icon" aria-hidden="true"><EaPlusIcon /></span>
           <span>{{ t('timeline.enemies.add') }}</span>
-        </EaButton>
-        <EaButton class="menu-item" variant="ghost" size="sm" @click="copyEnemy()">
-          <TimelineMenuActionIcon action="copy" />
-          <span>{{ t('common.copy') }}</span>
-          <kbd>Ctrl+C</kbd>
-        </EaButton>
-        <EaButton
-          class="menu-item"
-          variant="ghost"
-          size="sm"
-          :disabled="readOnly || !canPaste"
+        </TimelineMenuButton>
+        <TimelineMenuAction action="copy" @click="copyEnemy()" />
+        <TimelineMenuAction
+          action="paste"
+          :disabled="scenarioReadOnly || !canPaste"
           @click="pasteEnemy"
-          ><TimelineMenuActionIcon action="paste" />
-          <span>{{ t('common.paste') }}</span>
-          <kbd>Ctrl+V</kbd></EaButton
-        >
-        <EaButton
+        />
+        <TimelineMenuAction
+          action="delete"
           v-if="menu.enemyId"
-          class="menu-item delete-item"
-          variant="ghost"
-          size="sm"
-          :disabled="readOnly || enemies.length <= 1"
+          :disabled="scenarioReadOnly || enemies.length <= 1"
           @click="removeMenuEnemy"
-          ><TimelineMenuActionIcon action="delete" />
-          <span>{{ t('common.delete') }}</span></EaButton
-        >
-      </div>
+          hide-shortcut
+        />
+      </template>
     </TimelineContextMenuPortal>
     <div class="enemy-overview__rows">
       <div
@@ -527,7 +412,7 @@ const rows = computed(() =>
             type="button"
             class="enemy-overview__avatar"
             :class="{ 'is-selected': selectedId === row.id }"
-            :draggable="!readOnly"
+            :draggable="!scenarioReadOnly"
             :title="`${index + 1}. ${row.name}`"
             :aria-label="`${index + 1}. ${row.name}`"
             :aria-pressed="selectedId === row.id"
@@ -573,7 +458,6 @@ const rows = computed(() =>
           :end-frame="endFrame"
           :automatic-death="automaticDeath"
           :actual-death-frame="row.death"
-          :read-only="readOnly"
           :name="row.name"
           :custom-name="row.customName"
           :icon="row.icon"
@@ -582,9 +466,8 @@ const rows = computed(() =>
           :target-switches="(targetSwitches ?? []).filter(marker => marker.targetId === row.id)"
           @set-target="(frame, id) => emit('setTarget', row.id, frame, id)"
           @remove-target="emit('removeTarget', $event)"
-          :frame-px="framePx"
-          :px-frame="pxFrame"
-          :scroll-left="currentScrollLeft"
+          :frame-px="axis.x"
+          :px-frame="axis.frame"
           :snap-frames="snapFrames"
           @select="selectEnemy(row.id)"
           @open-detail="emit('openDetail', row.id)"
@@ -599,15 +482,10 @@ const rows = computed(() =>
             :start-frame="row.healthStartFrame"
             :end-frame="row.healthEndFrame"
             :top="row.markerLayout.height + 2"
-            :frame-px="framePx"
-            :px-frame="pxFrame"
-            :scroll-left="currentScrollLeft"
+            :frame-px="axis.x"
+            :px-frame="axis.frame"
           />
-          <div
-            v-if="row.id === selectedId"
-            class="enemy-overview__hits"
-            :style="{ left: -currentScrollLeft + 'px' }"
-          >
+          <div v-if="row.id === selectedId" class="enemy-overview__hits">
             <slot
               name="hits"
               :id="row.id"
@@ -619,7 +497,6 @@ const rows = computed(() =>
             v-if="row.id === selectedId"
             class="enemy-overview__states"
             :style="{
-              left: -currentScrollLeft + 'px',
               top: row.markerLayout.height + 2 + row.healthHeight + 'px',
               height: statusLanes(row.id) * rowPitch + 'px',
               clipPath:
@@ -645,36 +522,23 @@ const rows = computed(() =>
             v-for="(segment, index) in row.segments"
             :key="index"
             v-slot="{ events }"
-            :text="
-              row.name +
-              ' · ' +
-              t(segment.present ? 'timeline.enemies.present' : 'timeline.enemies.absent') +
-              (segment.mainTarget ? ' · ' + t('timeline.enemies.mainTarget') : '')
-            "
+            :text="segment.label"
           >
             <TimelineStatusDuration
               as="button"
               v-on="events"
-              :aria-label="
-                row.name +
-                ' · ' +
-                t(segment.present ? 'timeline.enemies.present' : 'timeline.enemies.absent') +
-                (segment.mainTarget ? ' · ' + t('timeline.enemies.mainTarget') : '')
-              "
+              :aria-label="segment.label"
               class="enemy-overview__segment"
               :class="{ absent: !segment.present, 'is-main-target': segment.mainTarget }"
               :style="{
                 marginLeft: segment.start === row.spawnFrame ? '2px' : '0px',
                 left:
-                  framePx(segment.start) -
-                  currentScrollLeft +
-                  (segment.start === row.spawnFrame ? iconSize : 0) +
-                  'px',
+                  axis.x(segment.start) + (segment.start === row.spawnFrame ? iconSize : 0) + 'px',
                 width:
                   Math.max(
                     0,
-                    framePx(segment.end) -
-                      framePx(segment.start) -
+                    axis.x(segment.end) -
+                      axis.x(segment.start) -
                       (segment.start === row.spawnFrame ? iconSize + 2 : 0),
                   ) + 'px',
               }"
@@ -688,8 +552,8 @@ const rows = computed(() =>
             class="enemy-overview__poise"
             aria-hidden="true"
             :style="{
-              left: framePx(segment.startFrame) - currentScrollLeft + 'px',
-              width: Math.max(1, framePx(segment.endFrame) - framePx(segment.startFrame)) + 'px',
+              left: axis.x(segment.startFrame) + 'px',
+              width: Math.max(1, axis.x(segment.endFrame) - axis.x(segment.startFrame)) + 'px',
             }"
           />
           <span
@@ -701,7 +565,7 @@ const rows = computed(() =>
             role="img"
             :aria-label="row.name + ' · ' + t('timeline.enemies.death')"
             :style="{
-              left: framePx(row.death) - currentScrollLeft + 'px',
+              left: axis.x(row.death) + 'px',
               top: row.markerLayout.markers.get('actualDeath')!.top + 'px',
               height: row.markerLayout.markers.get('actualDeath')!.height + 'px',
               width: iconSize + 'px',
@@ -734,7 +598,7 @@ header {
   display: flex;
   align-items: center;
   padding: 0 0 0 8px;
-  border-left: 3px solid #ff7875;
+  border-left: 3px solid currentColor;
   border-right: 1px solid var(--ea-divider, rgb(255 255 255 / 16%));
   background: var(--ea-workbench-panel, #252526);
   color: #ff7875;
@@ -846,6 +710,7 @@ header {
 }
 .enemy-overview__states {
   position: absolute;
+  left: 0;
   top: 28px;
   right: 0;
 }
@@ -942,6 +807,29 @@ header {
 }
 .enemy-overview__row.is-drop-after::after {
   bottom: 0;
+}
+
+html[data-theme='light'] header,
+html[data-theme='light'] .enemy-overview__death {
+  color: var(--ea-danger);
+}
+html[data-theme='light'] .enemy-overview__avatar:hover,
+html[data-theme='light'] .enemy-overview__row.is-drop-before,
+html[data-theme='light'] .enemy-overview__row.is-drop-after {
+  background: var(--ea-hover-fill);
+}
+html[data-theme='light'] .enemy-overview__row.is-selected .enemy-overview__lane {
+  background: var(--ea-track-lane-active);
+}
+html[data-theme='light'] .enemy-overview__segment.is-main-target:not(.absent)::before {
+  background: var(--ea-gear-accent);
+}
+html[data-theme='light'] .enemy-overview__poise {
+  background: repeating-linear-gradient(
+    135deg,
+    color-mix(in srgb, var(--ea-orange) 65%, transparent) 0 2px,
+    color-mix(in srgb, var(--ea-orange) 12%, transparent) 2px 10px
+  );
 }
 .enemy-overview__avatar[draggable='true'] {
   cursor: grab;

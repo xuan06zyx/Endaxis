@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import { formatFrameSeconds } from '../timeFormatting';
+import type { TimelineViewport } from '../useTimelineViewport';
+import { useTimelineEditorAccess } from '@/ui/timeline/timelineEditorAccess';
 import { EaTooltip } from '@/design-system';
 /**
  * 时间轴动作块的展示组件。
@@ -11,93 +14,71 @@ import { EditPen } from '@element-plus/icons-vue';
 import type { OperationType } from '../../../core/game-data/operatorDefinition';
 import { PROJECT_FPS } from '../../../core/project/schema';
 import { useAppearance } from '../../appearance/useAppearance';
-import { adaptColorForLightSurface, hexToRgba, solidFillForLightTrack } from '../../gameColors';
+import { hexToRgba, lightTrackColors } from '../../gameColors';
+import type { ConnectionPreview } from './useTimelineConnectionDrag';
 import type { TimelineConnectionPort } from './timelineConnections';
 import {
   projectTimelineHitMarkerLeftPx,
   type TimelineHitMarkerView,
 } from '../results/timelineHitProjection';
 
-const props = defineProps<{
-  actionId: string;
-  label: string;
-  operationType: OperationType | null;
-  left: number;
-  width: number;
-  /** 同轨文档顺序投影出的稳定叠放序号；只参与 paint，不进入项目模型。 */
-  stackOrder?: number;
-  selected?: boolean;
-  /** 原生成功分支回执确认的完美连携，不从时间邻接猜测。 */
-  perfect?: boolean;
-  disabled?: boolean;
-  locked?: boolean;
-  edited?: boolean;
-  showDecorations?: boolean;
-  lockedText?: string;
-  disabledText?: string;
-  editedText?: string;
-  moving?: boolean;
-  /**
-   * 技能已经开始，但模拟结果还不能确定技能块的结束时间。
-   * 此时块宽暂用技能定义中的时长，右侧显示虚线，表示这不是已算出的终点。
-   * 例如模拟只算到第 10 秒，而技能块应在第 12 秒结束。
-   */
-  durationPending?: boolean;
-  color?: string | null;
-  connectionToolEnabled?: boolean;
-  connectionDragging?: boolean;
-  connectionSourceActionId?: string | null;
-  connectionTargetValid?: boolean;
-  /** 合法性诊断归约到该技能块的警告标记。 */
-  warning?: boolean;
-  warningText?: string;
-  warningFallbackText?: string;
-  /** 技能块上的独立命中点标记，点击后打开命中详情。 */
-  hits?: readonly TimelineHitMarkerView[];
-  /** 轨道世界坐标的缓冲视窗；导出时留空以显示全部命中。 */
-  visibleLeftPx?: number;
-  visibleRightPx?: number;
-  /** 由该技能产生的时间膨胀流光，沿用旧版从技能块左侧开始并裁剪到块内。 */
-  timeDilationSegments?: readonly { readonly left: number; readonly width: number }[];
-  /** 由运行时冷却回执投影出的现实时间持续条；不预测模拟终点外的结束帧。 */
-  cooldownBars?: readonly {
-    readonly offsetFrames: number;
-    readonly durationFrames: number;
-    readonly completed: boolean;
-  }[];
-  /** 由该次释放创建的精确强化 Buff 实例生命周期。 */
-  enhancementBars?: readonly {
-    readonly offsetFrames: number;
-    readonly durationFrames: number;
-    readonly completed: boolean;
-  }[];
-  pxPerFrame: number;
-}>();
+import type { TimelineSkillBlockLayout } from '../timelineEditorViewModel';
+import {
+  skillCooldownColor,
+  skillTypeColor,
+  type TimelineBlockDisplay,
+  type TimelineDurationBar,
+} from '../results/timelineBlockDisplay';
+
+const props = defineProps<
+  TimelineBlockDisplay &
+    TimelineSkillBlockLayout & {
+      actionId: string;
+      operationType: OperationType | null;
+      selected?: boolean;
+      /** 原生成功分支回执确认的完美连携，不从时间邻接猜测。 */
+      perfect?: boolean;
+      disabled?: boolean;
+      locked?: boolean;
+      edited?: boolean;
+      lockedText: string;
+      disabledText: string;
+      editedText: string;
+      moving?: boolean;
+      /**
+       * 技能已经开始，但模拟结果还不能确定技能块的结束时间。
+       * 此时块宽暂用技能定义中的时长，右侧显示虚线，表示这不是已算出的终点。
+       * 例如模拟只算到第 10 秒，而技能块应在第 12 秒结束。
+       */
+      durationPending?: boolean;
+      connectionToolEnabled?: boolean;
+      connectionDrag?: ConnectionPreview | null;
+      /** 合法性诊断归约到该技能块的警告标记。 */
+      warning?: boolean;
+      warningFallbackText: string;
+      /** 技能块上的独立命中点标记，点击后打开命中详情。 */
+      hits: readonly TimelineHitMarkerView[];
+      viewport: TimelineViewport;
+      /** 由该技能产生的时间膨胀流光，沿用旧版从技能块左侧开始并裁剪到块内。 */
+      timeDilationSegments?: readonly { readonly left: number; readonly width: number }[];
+      pxPerFrame: number;
+    }
+>();
 
 const emit = defineEmits<{
-  select: [event: MouseEvent];
-  movePointerDown: [event: PointerEvent];
-  contextmenu: [event: MouseEvent];
-  connectionPointerDown: [event: PointerEvent, port: TimelineConnectionPort];
-  hitClick: [hitId: string, executionFrame?: number];
-  hoverChange: [hovered: boolean];
+  select: [event: MouseEvent, actionId: string];
+  movePointerDown: [event: PointerEvent, actionId: string];
+  pointermove: [event: PointerEvent, actionId: string];
+  contextmenu: [event: MouseEvent, actionId: string];
+  connectionPointerDown: [event: PointerEvent, actionId: string, port: TimelineConnectionPort];
+  hitClick: [actionId: string, hitId: string, executionFrame?: number];
+  hoverChange: [actionId: string, hovered: boolean];
 }>();
 
+const { scenarioReadOnly } = useTimelineEditorAccess();
 const connectionPorts: readonly TimelineConnectionPort[] = ['top', 'right', 'bottom', 'left'];
 const hovered = ref(false);
 const { appearance } = useAppearance();
-const isLightAppearance = computed(() => appearance.value === 'light');
-const decorationsVisible = computed(() => props.showDecorations !== false);
-const visibleHits = computed(() => {
-  const hits = props.hits ?? [];
-  const left = props.visibleLeftPx;
-  const right = props.visibleRightPx;
-  if (left === undefined || right === undefined) return hits;
-  return hits.filter(hit => {
-    const x = props.left + projectTimelineHitMarkerLeftPx(hit.leftPx);
-    return x >= left && x <= right;
-  });
-});
 
 const TYPE_SHORTHAND: Readonly<Partial<Record<OperationType, string>>> = {
   basicAttack: 'A',
@@ -109,115 +90,80 @@ const TYPE_SHORTHAND: Readonly<Partial<Record<OperationType, string>>> = {
   dodge: 'D',
 };
 
-const MAIN_ACTION_COLORS = {
-  basicAttack: '#aaaaaa',
-  battleSkill: '#ffffff',
-  comboSkill: '#fdd900',
-  dodge: '#69c0ff',
-  finisher: '#a61d24',
-  ultimate: '#00e5ff',
-  default: '#8c8c8c',
-} as const;
-
 const displayLabel = computed(() => {
   if (props.pxPerFrame * PROJECT_FPS >= 30) return props.label;
   return props.operationType === null ? '?' : (TYPE_SHORTHAND[props.operationType] ?? '?');
 });
 
-const defaultAccent = computed(() => {
-  switch (props.operationType) {
-    case 'comboSkill':
-      return MAIN_ACTION_COLORS.comboSkill;
-    case 'finisher':
-      return MAIN_ACTION_COLORS.finisher;
-    case 'plungingAttack':
-    case 'dodge':
-      return MAIN_ACTION_COLORS.dodge;
-    case 'ultimate':
-      return MAIN_ACTION_COLORS.ultimate;
-    case 'basicAttack':
-      return MAIN_ACTION_COLORS.basicAttack;
-    case 'battleSkill':
-      return MAIN_ACTION_COLORS.battleSkill;
-    default:
-      return MAIN_ACTION_COLORS.default;
-  }
-});
-
-const actionAccent = computed(() => props.color || defaultAccent.value);
-const paintedAccent = computed(() =>
-  isLightAppearance.value ? adaptColorForLightSurface(actionAccent.value) : actionAccent.value,
-);
 const showConnectionPorts = computed(() => {
-  if (props.connectionDragging) {
-    return hovered.value && props.connectionSourceActionId !== props.actionId;
+  if (scenarioReadOnly.value) return false;
+  if (props.connectionDrag) {
+    return hovered.value && props.connectionDrag.skillCastId !== props.actionId;
   }
   if (!props.connectionToolEnabled) return false;
   return hovered.value || props.selected === true;
 });
 
-const blockStyle = computed<Record<string, string>>(() => {
-  const accent = paintedAccent.value;
-  const light = isLightAppearance.value;
-  const surface = 'var(--ea-workbench-main, #18181c)';
+const blockStyle = computed(() => {
+  const { operationType } = props;
+  const accent = props.color || skillTypeColor(operationType);
+  const light = appearance.value === 'light';
+  const palette = light ? lightTrackColors(accent) : null;
+  const fill = operationType === 'basicAttack' ? palette?.attackFill : palette?.fill;
   const warningOffset = props.warning ? 14 : 0;
-  const disabledOffset = decorationsVisible.value && props.disabled ? 14 : 0;
-  return {
-    left: `${props.left}px`,
-    width: `${Math.max(2, props.width)}px`,
-    zIndex: `calc(${props.moving ? 20000 : props.selected ? 10000 : 10} + ${props.stackOrder ?? 0})`,
-    '--action-accent': accent,
-    '--action-surface': surface,
-    '--action-fill': light
-      ? solidFillForLightTrack(accent, props.operationType === 'basicAttack' ? 0.7 : 0.48)
-      : hexToRgba(accent, 0.15),
-    '--action-ultimate-center': light
-      ? solidFillForLightTrack(accent, 0.32)
-      : hexToRgba(accent, 0.5),
-    '--action-ultimate-middle': light
-      ? solidFillForLightTrack(accent, 0.5)
-      : hexToRgba(accent, 0.2),
-    '--action-ultimate-edge': light ? solidFillForLightTrack(accent, 0.64) : hexToRgba(accent, 0.1),
-    '--action-selected': light ? '#1a1b1e' : '#ffffff',
-    '--action-edge-ring': light ? '0 0 0 1px rgb(26 27 30 / 22%)' : 'none',
-    '--action-backdrop-filter': light ? 'none' : 'blur(4px)',
-    '--action-glow': hexToRgba(accent, light ? 0.18 : 0.5),
-    '--action-attack-border': light ? accent : hexToRgba(accent, 0.4),
-    '--action-perfect-fill': light
-      ? solidFillForLightTrack('#c8a000', 0.55)
-      : 'rgba(255, 236, 122, 0.18)',
-    '--action-perfect-color': light ? 'var(--ea-gold)' : '#fff7cf',
-    '--action-perfect-shadow': light
-      ? '0 0 0 1px rgba(140, 110, 0, 0.55), 0 0 10px rgba(180, 140, 0, 0.22)'
-      : '0 0 0 1px rgba(255, 242, 168, 0.75), 0 0 14px color-mix(in srgb, var(--ea-gold) 55%, transparent)',
-    '--cooldown-accent': light
-      ? adaptColorForLightSurface(
-          props.operationType === 'comboSkill'
-            ? MAIN_ACTION_COLORS.comboSkill
-            : props.operationType === 'ultimate'
-              ? MAIN_ACTION_COLORS.ultimate
-              : '#ff6fae',
-        )
-      : props.operationType === 'comboSkill'
-        ? 'var(--ea-gold)'
-        : props.operationType === 'ultimate'
-          ? MAIN_ACTION_COLORS.ultimate
-          : '#ff6fae',
-    '--enhancement-accent': light ? adaptColorForLightSurface('#b37feb') : '#b37feb',
+  const disabledOffset = props.showDecorations && props.disabled ? 14 : 0;
+  const style: Record<string, string> = {
+    width: `${props.width}px`,
+    zIndex: `calc(${props.moving ? 20000 : props.selected ? 10000 : 10} + ${props.stackOrder})`,
+    '--action-accent': palette?.edge ?? accent,
+    '--action-fill': fill ?? hexToRgba(accent, 0.15),
+    '--cooldown-accent': skillCooldownColor(operationType, appearance.value),
+    '--enhancement-accent': light ? lightTrackColors('#b37feb').ink : '#b37feb',
     '--disabled-mark-right': `${2 + warningOffset}px`,
     '--edited-mark-right': `${2 + warningOffset + disabledOffset}px`,
   };
+  if (operationType === 'basicAttack') {
+    style['--action-attack-border'] = light
+      ? 'color-mix(in srgb, var(--action-accent) 86%, white)'
+      : hexToRgba(accent, 0.4);
+  }
+  if (!light && (operationType === 'comboSkill' || operationType === 'ultimate')) {
+    style['--action-glow'] = hexToRgba(accent, 0.5);
+  }
+  if (!light && operationType === 'ultimate') {
+    style['--action-ultimate-middle'] = hexToRgba(accent, 0.2);
+    style['--action-ultimate-edge'] = hexToRgba(accent, 0.1);
+  }
+  return style;
 });
 
 function beginMove(event: PointerEvent): void {
-  if (props.connectionToolEnabled) return;
-  emit('movePointerDown', event);
+  if (scenarioReadOnly.value || props.connectionToolEnabled) return;
+  emit('movePointerDown', event, props.actionId);
 }
 
 function setHovered(value: boolean): void {
   hovered.value = value;
-  emit('hoverChange', value);
+  emit('hoverChange', props.actionId, value);
 }
+
+const visibleHits = computed<readonly TimelineHitMarkerView[] | undefined>(previous => {
+  const hits = props.hits;
+  if (hits.length === 0) return undefined;
+  const range = props.viewport.tracks;
+  if (!range) return hits;
+  const start = range.left - props.left;
+  const end = range.right - props.left;
+  const visible = hits.filter(hit => {
+    const offset = projectTimelineHitMarkerLeftPx(hit.leftPx);
+    return offset >= start && offset <= end;
+  });
+  if (visible.length === 0) return undefined;
+  if (visible.length === hits.length) return hits;
+  return previous?.length === visible.length && visible.every((hit, i) => hit === previous[i])
+    ? previous
+    : visible;
+});
 
 function markerStyle(marker: TimelineHitMarkerView): Record<string, string> {
   return {
@@ -226,31 +172,12 @@ function markerStyle(marker: TimelineHitMarkerView): Record<string, string> {
   };
 }
 
-function cooldownBarStyle(index: number): Record<string, string> {
-  const bar = props.cooldownBars?.[index];
-  if (bar === undefined) return {};
+function durationBarStyle(bar: TimelineDurationBar) {
   return {
     left: `${bar.offsetFrames * props.pxPerFrame}px`,
-    // 同一技能块的冷却区间先后发生，清零后重新计时仍使用同一行。
-    top: `${56 + (props.operationType === 'ultimate' ? 1 : 0) * 8}px`,
+    top: `${56 + bar.row * 8}px`,
     width: `${Math.max(1, bar.durationFrames * props.pxPerFrame)}px`,
   };
-}
-
-function enhancementBarStyle(index: number): Record<string, string> {
-  const bar = props.enhancementBars?.[index];
-  if (bar === undefined) return {};
-  const firstRow = props.operationType === 'ultimate' ? 2 : props.cooldownBars?.length ? 1 : 0;
-  return {
-    left: `${bar.offsetFrames * props.pxPerFrame}px`,
-    top: `${56 + (firstRow + index) * 8}px`,
-    width: `${Math.max(1, bar.durationFrames * props.pxPerFrame)}px`,
-  };
-}
-
-function formatDurationFrames(frames: number): string {
-  const seconds = frames / PROJECT_FPS;
-  return `${Number(seconds.toFixed(2))}s`;
 }
 </script>
 
@@ -266,31 +193,31 @@ function formatDurationFrames(frames: number): string {
       'is-locked': locked,
       'is-moving': moving,
       'is-duration-pending': durationPending,
-      'is-connection-tool': connectionToolEnabled,
+      'is-connection-tool': connectionToolEnabled && !scenarioReadOnly,
+      'is-read-only': scenarioReadOnly,
     }"
     :data-operation-type="operationType"
     :style="blockStyle"
     :draggable="false"
     @pointerdown="beginMove"
-    @click.stop="$emit('select', $event)"
-    @contextmenu.prevent.stop="$emit('contextmenu', $event)"
+    @pointermove="emit('pointermove', $event, actionId)"
+    @click.stop="$emit('select', $event, actionId)"
+    @contextmenu.prevent.stop="$emit('contextmenu', $event, actionId)"
     @mouseenter="setHovered(true)"
     @mouseleave="setHovered(false)"
     :data-selected="selected"
   >
-    <template v-if="decorationsVisible">
+    <template v-if="showDecorations">
       <span
         v-for="(segment, index) in timeDilationSegments ?? []"
         :key="index"
         class="time-dilation-segment"
         :style="{ left: `${segment.left}px`, width: `${segment.width}px` }"
         aria-hidden="true"
-      >
-        <span class="time-dilation-shimmer"></span>
-      </span>
+      />
     </template>
     <span class="action-label">{{ displayLabel }}</span>
-    <template v-if="decorationsVisible && operationType === 'ultimate' && !disabled">
+    <template v-if="showDecorations && operationType === 'ultimate' && !disabled">
       <span class="ultimate-side-bar ultimate-side-bar--left" aria-hidden="true"></span>
       <span
         v-if="!durationPending"
@@ -312,11 +239,11 @@ function formatDurationFrames(frames: number): string {
       :title="hit.title ?? ''"
       draggable="false"
       @pointerdown.stop
-      @mousedown.stop.prevent="$emit('hitClick', hit.hitId, hit.executionFrame)"
+      @mousedown.stop.prevent="$emit('hitClick', actionId, hit.hitId, hit.executionFrame)"
     ></span>
     <EaTooltip
       v-if="warning"
-      :content="warningText || warningFallbackText || ''"
+      :content="warningText || warningFallbackText"
       placement="top"
       effect="dark"
       :show-after="80"
@@ -343,13 +270,13 @@ function formatDurationFrames(frames: number): string {
       </span>
     </EaTooltip>
     <EditPen
-      v-if="decorationsVisible && edited"
+      v-if="showDecorations && edited"
       class="edited-mark"
       :aria-label="editedText"
       :title="editedText"
     />
     <span
-      v-if="decorationsVisible && locked"
+      v-if="showDecorations && locked"
       class="status-mark lock-mark"
       :aria-label="lockedText"
       :title="lockedText"
@@ -370,7 +297,7 @@ function formatDurationFrames(frames: number): string {
       </svg>
     </span>
     <span
-      v-if="decorationsVisible && disabled"
+      v-if="showDecorations && disabled"
       class="status-mark disabled-mark"
       :aria-label="disabledText"
       :title="disabledText"
@@ -391,32 +318,16 @@ function formatDurationFrames(frames: number): string {
       </svg>
     </span>
     <span
-      v-if="decorationsVisible"
-      v-for="(bar, index) in cooldownBars ?? []"
-      :key="`cooldown:${index}`"
-      class="cooldown-timeline-bar"
-      :class="{ 'is-pending': !bar.completed }"
-      :style="cooldownBarStyle(index)"
+      v-for="(bar, index) in durationBars"
+      :key="`${bar.kind}:${index}`"
+      :class="[`${bar.kind}-timeline-bar`, { 'is-pending': !bar.completed }]"
+      :style="durationBarStyle(bar)"
       aria-hidden="true"
     >
-      <span class="cooldown-timeline-bar__duration">{{
-        formatDurationFrames(bar.durationFrames)
+      <span class="duration-bar__duration">{{
+        formatFrameSeconds(bar.durationFrames, 'compact')
       }}</span>
-      <span v-if="bar.completed" class="cooldown-timeline-bar__end"></span>
-    </span>
-    <span
-      v-if="decorationsVisible"
-      v-for="(bar, index) in enhancementBars ?? []"
-      :key="`enhancement:${index}`"
-      class="enhancement-timeline-bar"
-      :class="{ 'is-pending': !bar.completed }"
-      :style="enhancementBarStyle(index)"
-      aria-hidden="true"
-    >
-      <span class="enhancement-timeline-bar__duration">{{
-        formatDurationFrames(bar.durationFrames)
-      }}</span>
-      <span v-if="bar.completed" class="enhancement-timeline-bar__end"></span>
+      <span v-if="bar.completed" class="duration-bar__end"></span>
     </span>
     <span
       v-for="port in connectionPorts"
@@ -425,21 +336,20 @@ function formatDurationFrames(frames: number): string {
       class="connection-port"
       :class="[
         `connection-port--${port}`,
-        { 'is-invalid-target': connectionTargetValid === false },
+        { 'is-invalid-target': connectionDrag && !connectionDrag.targets.has(actionId) },
       ]"
       :data-connection-action-id="actionId"
       :data-connection-port="port"
-      @pointerdown.stop.prevent="$emit('connectionPointerDown', $event, port)"
+      @pointerdown.stop.prevent="$emit('connectionPointerDown', $event, actionId, port)"
     ></span>
   </button>
 </template>
 
 <style scoped>
 .timeline-action-block {
-  --action-accent: #a5a5a8;
   --action-surface: var(--ea-workbench-main, #18181c);
-  --action-fill: color-mix(in srgb, var(--action-accent) 15%, transparent);
   position: absolute;
+  left: 0;
   /* 与旧版 actions-container 一致：技能块盖住挤入技能区域的 Buff 效果条。 */
   z-index: 10;
   top: var(--timeline-action-top, 55px);
@@ -458,7 +368,7 @@ function formatDurationFrames(frames: number): string {
   background-color: var(--action-surface);
   background-image: linear-gradient(var(--action-fill), var(--action-fill));
   color: var(--ea-action-fg, rgba(255, 255, 255, 0.9));
-  box-shadow: var(--action-edge-ring, none);
+  box-shadow: var(--ea-action-highlight, none);
   font-family: inherit;
   font-size: inherit;
   font-weight: 700;
@@ -477,14 +387,13 @@ function formatDurationFrames(frames: number): string {
 @media (hover: hover) and (pointer: fine) {
   .timeline-action-block:hover:not(:disabled) {
     border: 2px dashed var(--action-accent);
-    background-image: linear-gradient(var(--action-fill), var(--action-fill));
     color: var(--ea-action-fg, rgba(255, 255, 255, 0.9));
     filter: brightness(1.2);
   }
 
-  .timeline-action-block[data-selected='true']:hover:not(:disabled) {
-    border: 2px dashed var(--action-selected, #fff);
-    background-image: linear-gradient(var(--action-fill), var(--action-fill));
+  :where(html[data-theme='dark'])
+    .timeline-action-block[data-selected='true']:hover:not(:disabled) {
+    border: 2px dashed var(--ea-selection, #fff);
     color: var(--ea-action-fg, rgba(255, 255, 255, 0.9));
     box-shadow: 0 0 10px color-mix(in srgb, var(--action-accent) 50%, transparent);
   }
@@ -492,7 +401,7 @@ function formatDurationFrames(frames: number): string {
   .timeline-action-block:not([data-selected='true']):not(
       .is-disabled
     )[data-operation-type='basicAttack']:hover:not(:disabled) {
-    border: 1.5px solid color-mix(in srgb, var(--action-accent) 40%, transparent);
+    border: 1.5px solid var(--action-attack-border);
   }
 
   .timeline-action-block:not(.is-disabled)[data-operation-type='comboSkill']:hover:not(:disabled),
@@ -500,33 +409,7 @@ function formatDurationFrames(frames: number): string {
     border: 1.5px solid var(--action-accent);
   }
 
-  .timeline-action-block.is-perfect-combo:hover:not(:disabled) {
-    border-color: #fff2a8;
-    background-image: linear-gradient(var(--action-perfect-fill), var(--action-perfect-fill));
-    color: var(--action-perfect-color);
-    box-shadow: var(--action-perfect-shadow);
-  }
-
-  .timeline-action-block:not(.is-disabled)[data-operation-type='ultimate']:hover:not(:disabled) {
-    background-image: radial-gradient(
-      circle at center,
-      var(--action-ultimate-center) 0%,
-      var(--action-ultimate-middle) 70%,
-      var(--action-ultimate-edge) 100%
-    );
-  }
-
   .timeline-action-block.is-disabled:hover:not(:disabled) {
-    border: 2px dashed #555;
-    background-color: rgb(40 40 40 / 30%);
-    background-image: repeating-linear-gradient(
-      45deg,
-      transparent,
-      transparent 5px,
-      rgb(0 0 0 / 50%) 5px,
-      rgb(0 0 0 / 50%) 10px
-    );
-    color: #777;
     filter: brightness(1.08);
   }
 
@@ -536,8 +419,7 @@ function formatDurationFrames(frames: number): string {
 }
 
 .timeline-action-block[data-selected='true'] {
-  border: 2px dashed var(--action-selected, var(--ea-action-fg));
-  background-image: linear-gradient(var(--action-fill), var(--action-fill));
+  border: 2px dashed var(--ea-selection, #fff);
   color: var(--ea-action-fg, rgba(255, 255, 255, 0.9));
   box-shadow: 0 0 10px color-mix(in srgb, var(--action-accent) 50%, transparent);
 }
@@ -572,12 +454,8 @@ function formatDurationFrames(frames: number): string {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .timeline-action-block.is-perfect-combo::after,
-  .time-dilation-shimmer {
-    animation: none;
-  }
-
   .timeline-action-block.is-perfect-combo::after {
+    animation: none;
     opacity: 1;
   }
 }
@@ -598,7 +476,8 @@ function formatDurationFrames(frames: number): string {
   pointer-events: none;
 }
 
-.timeline-action-block.is-disabled {
+.timeline-action-block.is-disabled,
+.timeline-action-block.is-disabled:hover:not(:disabled) {
   border: 2px dashed #555;
   background-color: rgb(40 40 40 / 30%);
   background-image: repeating-linear-gradient(
@@ -610,11 +489,15 @@ function formatDurationFrames(frames: number): string {
   );
   color: #777;
   opacity: 0.6;
-  backdrop-filter: var(--action-backdrop-filter, blur(4px));
+  backdrop-filter: blur(4px);
 }
 
 .timeline-action-block.is-locked {
   cursor: not-allowed;
+}
+
+.timeline-action-block.is-read-only {
+  cursor: pointer;
 }
 
 .timeline-action-block.is-connection-tool {
@@ -623,7 +506,8 @@ function formatDurationFrames(frames: number): string {
 
 .connection-port {
   position: absolute;
-  z-index: 3;
+  /* 仅在连线模式显示，端口优先于同位置的命中标记。 */
+  z-index: 31;
   width: 16px;
   height: 16px;
   cursor: crosshair;
@@ -691,11 +575,20 @@ function formatDurationFrames(frames: number): string {
 .timeline-action-block:not(.is-disabled)[data-operation-type='ultimate'] {
   padding-right: 6px;
   padding-left: 6px;
+}
+
+.timeline-action-block:not(.is-disabled)[data-operation-type='ultimate'],
+.timeline-action-block:not(.is-disabled)[data-operation-type='comboSkill'] {
   border: 1.5px solid var(--action-accent);
   border-radius: 2px;
+  box-shadow: var(--ea-action-highlight, none);
+}
+
+:where(html[data-theme='dark'])
+  .timeline-action-block:not(.is-disabled)[data-operation-type='ultimate'] {
   background-image: radial-gradient(
     circle at center,
-    var(--action-ultimate-center) 0%,
+    var(--action-glow) 0%,
     var(--action-ultimate-middle) 70%,
     var(--action-ultimate-edge) 100%
   );
@@ -708,22 +601,22 @@ function formatDurationFrames(frames: number): string {
   border: 1.5px solid var(--action-attack-border);
 }
 
-.timeline-action-block:not(.is-disabled)[data-operation-type='comboSkill'] {
-  border: 1.5px solid var(--action-accent);
-  border-radius: 2px;
-  background-image: linear-gradient(var(--action-fill), var(--action-fill));
-  box-shadow: var(--action-edge-ring, none);
-}
-
-.timeline-action-block:not(.is-disabled)[data-operation-type='comboSkill'][data-selected='true'] {
+:where(html[data-theme='dark'])
+  .timeline-action-block:not(.is-disabled)[data-operation-type='comboSkill'][data-selected='true'] {
   box-shadow: 0 0 8px var(--action-glow);
 }
 
-.timeline-action-block:not(.is-disabled).is-perfect-combo {
-  border-color: #fff2a8;
+.timeline-action-block:not(.is-disabled).is-perfect-combo,
+.timeline-action-block:not(.is-disabled).is-perfect-combo:hover {
+  --action-perfect-fill: var(--ea-gold-fill, rgb(255 236 122 / 18%));
+  border-color: var(--ea-gold-line, #fff2a8);
   background-image: linear-gradient(var(--action-perfect-fill), var(--action-perfect-fill));
-  color: var(--action-perfect-color);
-  box-shadow: var(--action-perfect-shadow);
+  color: var(--ea-gold-ink, #fff7cf);
+  box-shadow: var(
+    --action-perfect-shadow,
+    0 0 0 1px rgb(255 242 168 / 75%),
+    0 0 14px color-mix(in srgb, var(--ea-gold) 55%, transparent)
+  );
 }
 
 .action-label {
@@ -755,115 +648,64 @@ function formatDurationFrames(frames: number): string {
   border-radius: 0 2px 2px 0;
 }
 
-.cooldown-timeline-bar {
-  position: absolute;
-  z-index: 2;
-  height: 2px;
-  background: var(--cooldown-accent, #ff6fae);
-  opacity: 0.6;
-  pointer-events: none;
-}
-
-.cooldown-timeline-bar__duration {
-  position: absolute;
-  top: 3px;
-  left: 0;
-  color: var(--cooldown-accent, #ff6fae);
-  font-size: 10px;
-  font-weight: 700;
-  line-height: 1;
-}
-
-.cooldown-timeline-bar__end {
-  position: absolute;
-  top: -3px;
-  width: 1px;
-  height: 8px;
-  background: var(--cooldown-accent, #ff6fae);
-}
-
-.cooldown-timeline-bar__end {
-  right: 0;
-}
-
+.cooldown-timeline-bar,
 .enhancement-timeline-bar {
   position: absolute;
   z-index: 2;
   height: 2px;
-  background: var(--enhancement-accent, #b37feb);
-  opacity: 0.8;
+  background: var(--bar-color);
   pointer-events: none;
 }
 
-.enhancement-timeline-bar__duration {
+.cooldown-timeline-bar {
+  --bar-color: var(--cooldown-accent);
+  opacity: var(--ea-cooldown-opacity);
+}
+
+.enhancement-timeline-bar {
+  --bar-color: var(--enhancement-accent, #b37feb);
+  opacity: 0.8;
+}
+
+.duration-bar__duration {
+  color: var(--bar-color);
   position: absolute;
   top: 3px;
   left: 0;
-  color: var(--enhancement-accent, #b37feb);
   font-size: 10px;
   font-weight: 700;
   line-height: 1;
 }
 
-.enhancement-timeline-bar__end {
+.duration-bar__end {
   position: absolute;
   top: -3px;
+  right: 0;
   width: 1px;
   height: 8px;
-  background: var(--enhancement-accent, #b37feb);
+  background: var(--bar-color);
 }
 
-.enhancement-timeline-bar__end {
-  right: 0;
-}
-
-.cooldown-timeline-bar.is-pending {
-  background: repeating-linear-gradient(
-    90deg,
-    var(--cooldown-accent, #ff6fae) 0 5px,
-    transparent 5px 8px
-  );
-}
-
+.cooldown-timeline-bar.is-pending,
 .enhancement-timeline-bar.is-pending {
-  background: repeating-linear-gradient(
-    90deg,
-    var(--enhancement-accent, #b37feb) 0 5px,
-    transparent 5px 8px
-  );
+  background: repeating-linear-gradient(90deg, var(--bar-color) 0 5px, transparent 5px 8px);
 }
 
 .time-dilation-segment {
-  position: absolute;
-  z-index: 1;
   top: 0;
   bottom: 0;
-  overflow: hidden;
-  border-right: 1px solid rgba(255, 255, 255, 0.3);
-  pointer-events: none;
+  border-right: 1px solid var(--ea-freeze-edge, rgba(255, 255, 255, 0.3));
+  background: var(--ea-freeze-fill, transparent);
 }
 
-.time-dilation-shimmer {
-  position: absolute;
-  inset: 0;
-  width: 200%;
+.time-dilation-segment::after {
   background: linear-gradient(
     90deg,
-    rgba(255, 255, 255, 0) 0%,
-    rgba(255, 255, 255, 0.15) 50%,
-    rgba(255, 255, 255, 0) 100%
+    rgb(255 255 255 / 0%),
+    rgb(255 255 255 / 15%),
+    rgb(255 255 255 / 0%)
   );
   will-change: transform;
-  animation: time-dilation-shimmer 1.5s infinite linear;
-}
-
-@keyframes time-dilation-shimmer {
-  from {
-    transform: translateX(-100%);
-  }
-  to {
-    transform: translateX(50%);
-  }
 }
 
 .status-mark {
@@ -908,7 +750,7 @@ function formatDurationFrames(frames: number): string {
   justify-content: center;
   width: 12px;
   height: 12px;
-  color: #ff4d4f;
+  color: var(--ea-danger);
   filter: drop-shadow(0 1px 2px rgb(0 0 0 / 80%));
   cursor: default;
 }
@@ -957,42 +799,66 @@ function formatDurationFrames(frames: number): string {
   }
 }
 
-:global(html[data-theme='light'] .timeline-action-block) {
-  color: var(--ea-action-fg, #1a1b1e);
-  text-shadow: none;
+:where(html[data-theme='light']) .timeline-action-block {
+  --action-perfect-shadow: 0 0 0 1px var(--ea-gold-line);
+  background: var(--action-fill);
 }
 
-:global(html[data-theme='light'] .timeline-action-block.is-disabled) {
-  border-color: #9aa0a8;
-  background-color: rgb(26 27 30 / 8%);
+html[data-theme='light'] .timeline-action-block:is([data-selected='true'], .is-moving) {
+  outline: 1px solid var(--ea-selection);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--ea-selection) 35%, transparent);
+  filter: none;
+}
+
+html[data-theme='light'] .duration-bar__duration {
+  text-shadow:
+    0 0 2px #fff,
+    0 0 2px #fff;
+}
+
+:global(html[data-theme='light'] .timeline-action-block .enhancement-timeline-bar) {
+  opacity: 1;
+}
+
+:global(
+  html[data-theme='light'] .timeline-action-block :is(.status-mark, .edited-mark, .warning-mark)
+) {
+  filter: none;
+}
+
+:global(html[data-theme='light'] .timeline-action-block .hit-marker:not(:hover)) {
+  background: #ef776e;
+  border-color: var(--ea-danger);
+  box-shadow: none;
+}
+
+:global(html[data-theme='light'] .timeline-action-block .hit-marker.is-triggered:not(:hover)) {
+  background: #ffbf58;
+  border-color: var(--ea-orange);
+}
+
+:global(html[data-theme='light'] .timeline-action-block .hit-marker.is-link-buffed:not(:hover)) {
+  background: #73c5e7;
+  border-color: var(--ea-info);
+}
+
+html[data-theme='light'] .timeline-action-block.is-disabled,
+html[data-theme='light'] .timeline-action-block.is-disabled:hover:not(:disabled) {
+  border-color: #8898aa;
+  background-color: var(--ea-workbench-header);
   background-image: repeating-linear-gradient(
     45deg,
     transparent,
     transparent 5px,
-    rgb(26 27 30 / 12%) 5px,
-    rgb(26 27 30 / 12%) 10px
+    color-mix(in srgb, var(--ea-fg-secondary) 9%, transparent) 5px 10px
   );
-  color: #7a7f88;
-}
-
-@media (hover: hover) and (pointer: fine) {
-  :global(html[data-theme='light'] .timeline-action-block.is-disabled:hover:not(:disabled)) {
-    border-color: #9aa0a8;
-    background-color: rgb(26 27 30 / 8%);
-    background-image: repeating-linear-gradient(
-      45deg,
-      transparent,
-      transparent 5px,
-      rgb(26 27 30 / 12%) 5px,
-      rgb(26 27 30 / 12%) 10px
-    );
-    color: #7a7f88;
-  }
+  color: var(--ea-fg-muted);
+  backdrop-filter: none;
 }
 
 :global(html[data-theme='light'] .timeline-action-block.is-perfect-combo::after) {
-  border-color: rgb(140 110 0 / 70%);
-  box-shadow: 0 0 10px rgb(180 140 0 / 22%);
+  border-color: var(--ea-gold-line);
+  box-shadow: 0 0 10px rgb(195 154 32 / 20%);
 }
 
 :global(.timeline-warning-tooltip) {

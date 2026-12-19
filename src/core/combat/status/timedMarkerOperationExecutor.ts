@@ -1,57 +1,40 @@
-import type { CompiledTargetQuery } from '../../compiler/compiledGraphData';
-import { stringInputExpression } from '../../compiler/compiledGraphData';
-import type { CompiledStringInput, CompiledCondition } from '../../compiler/compiledGraphData.ts';
+import type { OperationStepData } from '../state/actionState';
+import { requireOperationState } from '../actions/operationStepData';
+import type { ConditionFor } from '../actions/combatOperationDispatch';
+import type { OperationFor } from '../../compiler/combatProgram';
 
-import type { CombatOperationContext } from '../skills/skillRuntime';
+import type { QueryCombatTargets, CombatOperationContext } from '../skills/skillRuntime';
 /**
  * 执行定时标记的创建、条件查询与动作结束清理。
  * 目标到实体容器的映射由装配层提供；动态时长只读取当前技能实例黑板。
  */
-import type { ResolvedCombatOperationStep } from '../../compiler/combatProgram';
 import {
   firstRuntimeEntityTarget,
   runtimeTargetEntityId,
-  type RuntimeTargetRef,
 } from '../../game-data/logicalAbilityEntity';
 
 import type { GlobalCooldowns } from '../skills/globalCooldowns';
-import { resolveActionValueOperand } from '../actions/actionBlackboard';
-import type { CombatOperationExecutor } from '../skills/skillRuntime';
+import { resolveActionValueOperand, resolveActionStringOperand } from '../actions/actionBlackboard';
 import type { TimedMarkerClock, TimedMarkerContainer } from './timedMarkers';
-import { CombatOperationPrograms } from '../actions/combatOperationPrograms';
-import type { TimedMarkerActionState, TimedMarkerActionReference } from '../state/actionState';
-
-type RuntimeOperation = ResolvedCombatOperationStep;
 
 export interface TimedMarkerOperationDependencies {
   readonly resolveEventTarget: (targetId: string) => TimedMarkerContainer;
-  readonly queryTargets: (
-    query: CompiledTargetQuery,
-    context: CombatOperationContext,
-  ) => readonly RuntimeTargetRef[];
+  readonly queryTargets: QueryCombatTargets;
   readonly globalScaledClock: TimedMarkerClock;
   readonly globalCooldowns?: GlobalCooldowns;
-  readonly delegate: CombatOperationExecutor;
 }
 
-export class TimedMarkerOperationExecutor implements CombatOperationExecutor {
-  readonly runtimeState: TimedMarkerActionState;
-  readonly programs: CombatOperationPrograms;
+export class TimedMarkerOperationExecutor {
   /** 新建标记的当前分支对象缓存；恢复项必须通过 ownerId 从装配根解析。 */
   readonly #ownerBindings = new Map<string, TimedMarkerContainer>();
 
-  constructor(
-    readonly dependencies: TimedMarkerOperationDependencies,
-    restored?: {
-      readonly state: TimedMarkerActionState;
-      readonly programs: CombatOperationPrograms;
-    },
-  ) {
-    this.runtimeState = restored?.state ?? { markers: new Map() };
-    this.programs = restored?.programs ?? new CombatOperationPrograms();
-  }
+  constructor(readonly dependencies: TimedMarkerOperationDependencies) {}
 
-  execute(step: RuntimeOperation, context?: CombatOperationContext): boolean {
+  execute(
+    step: OperationFor<'timedMarkers'>,
+    context?: CombatOperationContext,
+    data?: OperationStepData,
+  ): boolean {
     if (step.kind === 'setGlobalCooldown') {
       if (context === undefined)
         throw new Error('setGlobalCooldown requires a combat operation context');
@@ -69,30 +52,29 @@ export class TimedMarkerOperationExecutor implements CombatOperationExecutor {
       );
       return true;
     }
-    if (step.kind !== 'createTimedMarker') {
-      return context === undefined
-        ? this.dependencies.delegate.execute(step)
-        : this.dependencies.delegate.execute(step, context);
-    }
     if (context === undefined) {
       throw new Error('createTimedMarker requires a combat operation context');
     }
     const targets = [...this.dependencies.queryTargets(step.parameters.targets, context)];
     if (targets.length === 0) return false;
-    const created: TimedMarkerActionReference[] = [];
-    if (step.parameters.autoFinishByAction) {
-      const slot = this.programs.slot(step);
-      // 原生非空执行先清空句柄列表，但不移除上次创建的标记。
-      for (const previous of this.runtimeState.markers.get(slot) ?? [])
-        this.#ownerBindings.delete(previous.sourceTargetId);
-      this.runtimeState.markers.set(slot, created);
+    const created = step.parameters.autoFinishByAction
+      ? requireOperationState(data, step.kind).markers
+      : undefined;
+    if (created) {
+      // 非空执行只替换句柄，不移除上次创建的标记。
+      for (const previous of created) this.#ownerBindings.delete(previous.sourceTargetId);
+      created.length = 0;
     }
     for (const entity of targets) {
       const ownerId = runtimeTargetEntityId(entity);
       if (ownerId === undefined) continue;
       const target = this.#resolveOwner(ownerId);
       // 原生逐个有效目标读取 ID 和时长，不能提升到目标查询或遍历之前。
-      const markerId = resolveMarkerId(step.parameters.markerId, context);
+      const markerId = resolveActionStringOperand(
+        step.parameters.markerId,
+        context?.blackboard,
+        'marker id',
+      );
       const duration = resolveActionValueOperand(
         step.parameters.durationSeconds,
         context.blackboard,
@@ -104,7 +86,7 @@ export class TimedMarkerOperationExecutor implements CombatOperationExecutor {
         global ? this.dependencies.globalScaledClock : target.clock,
         global ? 'globalScaled' : 'default',
       );
-      if (step.parameters.autoFinishByAction) {
+      if (created) {
         const reference = { ownerId: target.ownerId, sourceTargetId: handle.sourceTargetId };
         created.push(reference);
         this.#ownerBindings.set(handle.sourceTargetId, target);
@@ -113,23 +95,23 @@ export class TimedMarkerOperationExecutor implements CombatOperationExecutor {
     return true;
   }
 
-  end(step: RuntimeOperation, context?: CombatOperationContext): void {
-    if (step.kind === 'setGlobalCooldown') return;
-    if (step.kind === 'createTimedMarker') {
-      const slot = this.programs.slot(step);
-      for (const marker of this.runtimeState.markers.get(slot) ?? []) {
-        (
-          this.#ownerBindings.get(marker.sourceTargetId) ?? this.#resolveOwner(marker.ownerId)
-        ).remove(marker.sourceTargetId);
-        this.#ownerBindings.delete(marker.sourceTargetId);
-      }
-      this.runtimeState.markers.delete(slot);
-      return;
+  end(
+    step: OperationFor<'timedMarkers'>,
+    _context?: CombatOperationContext,
+    data?: OperationStepData,
+  ): void {
+    if (step.kind !== 'createTimedMarker' || !step.parameters.autoFinishByAction) return;
+    const { markers } = requireOperationState(data, step.kind);
+    for (const marker of markers) {
+      (this.#ownerBindings.get(marker.sourceTargetId) ?? this.#resolveOwner(marker.ownerId)).remove(
+        marker.sourceTargetId,
+      );
+      this.#ownerBindings.delete(marker.sourceTargetId);
     }
-    this.dependencies.delegate.end?.(step, context);
+    markers.length = 0;
   }
 
-  evaluate(condition: CompiledCondition, context?: CombatOperationContext): boolean {
+  evaluate(condition: ConditionFor<'timedMarkers'>, context?: CombatOperationContext): boolean {
     if (condition.kind === 'globalCooldownPresent') {
       if (!context) throw new Error('globalCooldownPresent requires an action context');
       const target = firstRuntimeEntityTarget(
@@ -142,35 +124,19 @@ export class TimedMarkerOperationExecutor implements CombatOperationExecutor {
       const exists = cooldowns.has(id, condition.markerId);
       return condition.returnTrueIfNotExists ? !exists : exists;
     }
-    if (condition.kind === 'timedMarkerPresent') {
-      if (!context) throw new Error('timedMarkerPresent requires an action context');
-      const target = firstRuntimeEntityTarget(
-        this.dependencies.queryTargets(condition.target, context),
-      );
-      const id = target === undefined ? undefined : runtimeTargetEntityId(target);
-      if (id === undefined) return false;
-      const exists = this.#resolveOwner(id).has(resolveMarkerId(condition.markerId, context));
-      return condition.returnTrueIfNotExists ? !exists : exists;
-    }
-    return context === undefined
-      ? this.dependencies.delegate.evaluate(condition)
-      : this.dependencies.delegate.evaluate(condition, context);
+    if (!context) throw new Error('timedMarkerPresent requires an action context');
+    const target = firstRuntimeEntityTarget(
+      this.dependencies.queryTargets(condition.target, context),
+    );
+    const id = target === undefined ? undefined : runtimeTargetEntityId(target);
+    if (id === undefined) return false;
+    const exists = this.#resolveOwner(id).has(
+      resolveActionStringOperand(condition.markerId, context?.blackboard, 'marker id'),
+    );
+    return condition.returnTrueIfNotExists ? !exists : exists;
   }
 
   #resolveOwner(ownerId: string): TimedMarkerContainer {
     return this.dependencies.resolveEventTarget(ownerId);
   }
-}
-
-function resolveMarkerId(
-  operand: CompiledStringInput,
-  context: CombatOperationContext | undefined,
-): string {
-  const expression = stringInputExpression(operand);
-  if (typeof expression === 'string') return expression;
-  const value = context?.blackboard.getString(expression.blackboardKey);
-  if (value === undefined || value.length === 0) {
-    throw new Error(`marker id blackboard '${expression.blackboardKey}' is missing`);
-  }
-  return value;
 }

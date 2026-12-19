@@ -1,3 +1,5 @@
+import { createOperationData } from './operationStepData';
+import { testCombatOperations } from '../../../test/combatOperations';
 import { singleTargetList } from '../../game-data/logicalAbilityEntity';
 import type { RuntimeTargetRef } from '../../game-data/logicalAbilityEntity';
 import { numberInput, conditionInput, stringInput } from '../../../test/compiledGraphInputs';
@@ -9,33 +11,22 @@ import { CombatVitals } from '../resources/combatVitals';
 import { createStateTestSession } from '../../../test/stateTestSession';
 import { CombatAttributeSet } from '../attributes/combatAttributes';
 
-const delegate = {
-  execute: vi.fn(() => false),
-  evaluate: vi.fn(() => false),
-};
-
 describe('ActionBlackboardOperationExecutor', () => {
   it('restores raw override ownership with its branch and releases every repeated execution handle', () => {
     const attributes = new CombatAttributeSet<string>();
     attributes.define('PhysicalResistance', 10, {});
     const ports = (values: CombatAttributeSet<string>) => ({
       read: () => 0,
-      queryTargets: () => [{ kind: 'enemy' as const, enemyId: 'enemy' }],
       pushRawOverride: (_id: string, key: string, value: number) =>
         values.pushRawOverride(key, value),
       popRawOverride: (_id: string, key: string, token: number) =>
         values.popRawOverride(key, token),
     });
-    const executor = new ActionBlackboardOperationExecutor(
-      delegate,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      ports(attributes),
-    );
+    const queryTargets = () => [{ kind: 'enemy' as const, enemyId: 'enemy' }];
+    const executor = new ActionBlackboardOperationExecutor({
+      queryTargets,
+      entityProperties: ports(attributes),
+    });
     const step = {
       kind: 'overrideRawAttributes' as const,
       parameters: {
@@ -49,37 +40,30 @@ describe('ActionBlackboardOperationExecutor', () => {
       },
     };
     const context = { blackboard: new ActionBlackboard({ resist: 20.2 }), actionOwnerId: 'enemy' };
-    executor.execute(step, context);
+    const data = createOperationData(step);
+    executor.execute(step, context, data);
     expect(attributes.get('PhysicalResistance')).toBe(Math.fround(20.2));
     context.blackboard.assignDynamic('resist', 30);
-    executor.execute(step, context);
+    executor.execute(step, context, data);
     const copied = createStateTestSession(
-      { attributes: attributes.runtimeState, actions: executor.runtimeState },
+      { attributes: attributes.runtimeState, actions: data },
       () => undefined,
     ).read();
     const branch = new CombatAttributeSet(copied.attributes);
-    const restored = new ActionBlackboardOperationExecutor(
-      delegate,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      ports(branch),
-      { state: copied.actions, programs: executor.programs },
-    );
-    restored.prepare(step);
+    const restored = new ActionBlackboardOperationExecutor({
+      queryTargets,
+      entityProperties: ports(branch),
+    });
+    restored.prepare(step, undefined, copied.actions);
     expect(branch.get('PhysicalResistance')).toBe(10);
     expect(attributes.get('PhysicalResistance')).toBe(30);
-    executor.end(step, context);
+    executor.end(step, undefined, data);
     expect(attributes.get('PhysicalResistance')).toBe(10);
   });
   it('随机整数在执行时读取上下界，保留原生容差、右开边界及等值区间的取样顺序', () => {
-    const executor = new ActionBlackboardOperationExecutor(
-      delegate,
-      new ExplicitProbabilitySampleSource([0, 0.999999, 0.5, 0]),
-    );
+    const executor = new ActionBlackboardOperationExecutor({
+      probabilitySamples: new ExplicitProbabilitySampleSource([0, 0.999999, 0.5, 0]),
+    });
     const blackboard = new ActionBlackboard({ min: 1.000001, max: 4.000001 });
     const step = {
       kind: 'storeRandomInteger',
@@ -102,18 +86,11 @@ describe('ActionBlackboardOperationExecutor', () => {
     expect(() => executor.execute(step, { blackboard })).toThrow('exhausted');
   });
   it('固定槽位读取元素编号，空槽写默认值且每次重新读取槽位变量', () => {
-    const executor = new ActionBlackboardOperationExecutor(
-      delegate,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      {
-        sourceId: 'caster',
-        resolve: () => 'electric',
-        readSquadSlot: index => (index === 2 ? 'ally' : undefined),
-      },
-    );
+    const executor = new ActionBlackboardOperationExecutor({
+      casterId: 'caster',
+      readOperator: () => ({ element: 'electric' }),
+      readSquadSlot: index => (index === 2 ? 'ally' : undefined),
+    });
     const blackboard = new ActionBlackboard({ slot: 2 });
     const step = {
       kind: 'storeCharacterTypeBySquadSlot',
@@ -134,16 +111,15 @@ describe('ActionBlackboardOperationExecutor', () => {
       { kind: 'spatialPoint', pointId: 1 },
       { kind: 'operator', operatorId: 'caster' },
     ];
-    const resolve = vi.fn((id: string) => (id === 'caster' ? ('nature' as const) : undefined));
-    const queryTargets = vi.fn(() => targets);
-    const executor = new ActionBlackboardOperationExecutor(
-      delegate,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      { sourceId: 'caster', resolve, queryTargets },
+    const resolve = vi.fn((id: string) =>
+      id === 'caster' ? { element: 'nature' as const } : undefined,
     );
+    const queryTargets = vi.fn(() => targets);
+    const executor = new ActionBlackboardOperationExecutor({
+      casterId: 'caster',
+      readOperator: resolve,
+      queryTargets,
+    });
     const blackboard = new ActionBlackboard({ code: -1 });
     const step = {
       kind: 'storeCharacterTypeCode',
@@ -169,23 +145,16 @@ describe('ActionBlackboardOperationExecutor', () => {
   it('职业编号沿原生枚举且队伍槽位保留空槽，不按职业展示顺序或队员压缩顺序推断', () => {
     let target: RuntimeTargetRef = { kind: 'operator', operatorId: 'caster' };
     const queryTargets = (): RuntimeTargetRef[] => [{ kind: 'spatialPoint', pointId: 1 }, target];
-    const executor = new ActionBlackboardOperationExecutor(
-      delegate,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      {
-        sourceId: 'caster',
-        resolve: () => 'electric',
-        queryTargets,
-        readSquadSlotIndex: id => (id === 'caster' ? 2 : undefined),
-      },
-      {
-        queryTargets,
-        resolve: id => (id === 'caster' ? 'vanguard' : id === 'ally' ? 'caster' : undefined),
-      },
-    );
+    const executor = new ActionBlackboardOperationExecutor({
+      casterId: 'caster',
+      queryTargets,
+      readOperator: id =>
+        id === 'caster'
+          ? { element: 'electric', squadSlotIndex: 2, operatorRole: 'vanguard' }
+          : id === 'ally'
+            ? { element: 'electric', operatorRole: 'caster' }
+            : undefined,
+    });
     const blackboard = new ActionBlackboard({ role: -1, slot: -1 });
     const parameters = { target: { kind: 'owner' }, outputKey: 'role' } as const;
     expect(executor.execute({ kind: 'storeProfession', parameters }, { blackboard })).toBe(true);
@@ -213,18 +182,11 @@ describe('ActionBlackboardOperationExecutor', () => {
   });
 
   it('读取角色原生类型，只写成功目标；重复执行和缺失目标不改写语义', () => {
-    const executor = new ActionBlackboardOperationExecutor(
-      delegate,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      {
-        sourceId: 'caster',
-        resolve: () => 'electric',
-        readTypeId: id => (id === 'caster' ? 'Pulse' : undefined),
-      },
-    );
+    const executor = new ActionBlackboardOperationExecutor({
+      casterId: 'caster',
+      readOperator: id =>
+        id === 'caster' ? { element: 'electric', characterTypeId: 'Pulse' } : undefined,
+    });
     const blackboard = new ActionBlackboard();
     const step = {
       kind: 'storeCharacterTypeId',
@@ -252,7 +214,7 @@ describe('ActionBlackboardOperationExecutor', () => {
   });
 
   it('字符串比较保留大小写、空字符串和动态读取，不为缺失变量补默认值', () => {
-    const executor = new ActionBlackboardOperationExecutor(delegate);
+    const executor = new ActionBlackboardOperationExecutor();
     const blackboard = new ActionBlackboard({ type: 'Pulse' });
     const condition = { kind: 'stringEquals', left: stringInput('type'), right: 'Pulse' } as const;
     expect(executor.evaluate(condition, { blackboard })).toBe(true);
@@ -265,22 +227,37 @@ describe('ActionBlackboardOperationExecutor', () => {
     ).toThrow("missing string variable 'missing'");
   });
 
+  it('武器筛选取首个实体，跳过位置但不跳过敌人', () => {
+    const ally = { kind: 'operator', operatorId: 'a' } as const;
+    let targets: RuntimeTargetRef[] = [{ kind: 'enemy', enemyId: 'enemy' }, ally];
+    const readOperator = vi.fn(() => ({ weaponType: 'sword' as const }));
+    const executor = new ActionBlackboardOperationExecutor({
+      queryTargets: () => targets,
+      readOperator,
+    });
+    const context = { blackboard: new ActionBlackboard() };
+    const condition = {
+      kind: 'operatorWeaponTypeIn',
+      target: { kind: 'inputTarget' },
+      weaponTypes: ['sword'],
+    } as const;
+    expect(executor.evaluate(condition, context)).toBe(false);
+    expect(readOperator).not.toHaveBeenCalled();
+    targets = [{ kind: 'spatialPoint', pointId: 1 }, ally];
+    expect(executor.evaluate(condition, context)).toBe(true);
+    expect(readOperator).toHaveBeenCalledWith('a');
+    expect(executor.evaluate({ ...condition, weaponTypes: [] }, context)).toBe(false);
+  });
+
   it('checks the queried character profession and rejects non-character or missing targets', () => {
-    const executor = new ActionBlackboardOperationExecutor(
-      delegate,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      {
-        queryTargets: (_query, context) =>
-          context.actionInputTargets?.[0]
-            ? [{ kind: 'spatialPoint', pointId: 1 }, context.actionInputTargets?.[0]]
-            : [],
-        resolve: entityId => (entityId === 'gilberta-target' ? 'guard' : undefined),
-      },
-    );
+    const executor = new ActionBlackboardOperationExecutor({
+      queryTargets: (_query, context) =>
+        context.actionInputTargets?.[0]
+          ? [{ kind: 'spatialPoint', pointId: 1 }, context.actionInputTargets?.[0]]
+          : [],
+      readOperator: entityId =>
+        entityId === 'gilberta-target' ? { operatorRole: 'guard' } : undefined,
+    });
     const condition = {
       kind: 'operatorRoleIn',
       target: { kind: 'inputTarget' },
@@ -301,14 +278,14 @@ describe('ActionBlackboardOperationExecutor', () => {
     ).toBe(false);
     expect(executor.evaluate(condition, { blackboard: new ActionBlackboard() })).toBe(false);
 
-    expect(() => new ActionBlackboardOperationExecutor(delegate).evaluate(condition)).toThrow(
+    expect(() => new ActionBlackboardOperationExecutor().evaluate(condition)).toThrow(
       'operatorRoleIn requires an operator registry',
     );
   });
 
   it('stores the integer frame exposed by the current timeline host', () => {
     const blackboard = new ActionBlackboard();
-    const executor = new ActionBlackboardOperationExecutor(delegate);
+    const executor = new ActionBlackboardOperationExecutor();
 
     expect(
       executor.execute(
@@ -320,7 +297,7 @@ describe('ActionBlackboardOperationExecutor', () => {
   });
 
   it('rejects timeline frame reads outside a skill timeline host', () => {
-    const executor = new ActionBlackboardOperationExecutor(delegate);
+    const executor = new ActionBlackboardOperationExecutor();
     expect(() =>
       executor.execute(
         { kind: 'storeCurrentTimelineFrame', parameters: { outputKey: 'frame' } },
@@ -331,12 +308,10 @@ describe('ActionBlackboardOperationExecutor', () => {
 
   it('reads the Buff owner current skill frame and returns false when no skill is active', () => {
     let currentFrame: number | undefined = 45;
-    const executor = new ActionBlackboardOperationExecutor(
-      delegate,
-      undefined,
-      undefined,
-      ownerId => (ownerId === 'operator' ? currentFrame : undefined),
-    );
+    const executor = new ActionBlackboardOperationExecutor({
+      resolveOwnerCurrentSkillTimelineFrame: ownerId =>
+        ownerId === 'operator' ? currentFrame : undefined,
+    });
     const blackboard = new ActionBlackboard();
     const step = {
       kind: 'storeCurrentTimelineFrame',
@@ -353,7 +328,7 @@ describe('ActionBlackboardOperationExecutor', () => {
 
   it('stores native Value and RealDelta from an sp-gain event independently', () => {
     const blackboard = new ActionBlackboard();
-    const executor = new ActionBlackboardOperationExecutor(delegate);
+    const executor = new ActionBlackboardOperationExecutor();
 
     expect(
       executor.execute(
@@ -384,16 +359,16 @@ describe('ActionBlackboardOperationExecutor', () => {
   });
 
   it('treats the timeline as an active combat phase', () => {
-    const executor = new ActionBlackboardOperationExecutor(delegate);
+    const executor = new ActionBlackboardOperationExecutor();
     expect(executor.evaluate({ kind: 'combatActive' })).toBe(true);
   });
 
   it('stores a non-converted Buff-source attribute with the native scaling order', () => {
     const reads: unknown[] = [];
     const blackboard = new ActionBlackboard({ multiplier: 2, base: 3 });
-    const executor = new ActionBlackboardOperationExecutor(delegate, undefined, {
-      sourceId: 'fallback',
-      read: (sourceId, request) => {
+    const executor = new ActionBlackboardOperationExecutor({
+      casterId: 'fallback',
+      readSourceAttribute: (sourceId, request) => {
         reads.push([sourceId, request.attribute, request.stage]);
         return 7.75;
       },
@@ -424,9 +399,9 @@ describe('ActionBlackboardOperationExecutor', () => {
 
   it('does not read the divisor when StoreAttributeValue floor mode is disabled', () => {
     const blackboard = new ActionBlackboard();
-    const executor = new ActionBlackboardOperationExecutor(delegate, undefined, {
-      sourceId: 'source',
-      read: () => 7.75,
+    const executor = new ActionBlackboardOperationExecutor({
+      casterId: 'source',
+      readSourceAttribute: () => 7.75,
     });
 
     executor.execute(
@@ -456,10 +431,10 @@ describe('ActionBlackboardOperationExecutor', () => {
     ];
     const read = vi.fn(() => 0.123456789);
     const queryTargets = vi.fn(() => targets);
-    const executor = new ActionBlackboardOperationExecutor(delegate, undefined, {
-      sourceId: 'caster',
-      read,
+    const executor = new ActionBlackboardOperationExecutor({
       queryTargets,
+      casterId: 'caster',
+      readSourceAttribute: read,
     });
     const blackboard = new ActionBlackboard();
     const context = { blackboard, actionOwnerId: 'owner', buffSourceId: 'different-source' };
@@ -496,22 +471,15 @@ describe('ActionBlackboardOperationExecutor', () => {
       { kind: 'abilityEntity' as const, instanceId: 7 },
       { kind: 'abilityEntity' as const, instanceId: 8 },
     ]);
-    const executor = new ActionBlackboardOperationExecutor(
-      delegate,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      {
-        queryTargets,
+    const executor = new ActionBlackboardOperationExecutor({
+      queryTargets,
+      entityProperties: {
         read: (entityId, property) => {
           reads.push([entityId, property]);
           return 17;
         },
       },
-    );
+    });
 
     expect(
       executor.execute(
@@ -559,16 +527,9 @@ describe('ActionBlackboardOperationExecutor', () => {
     const blackboard = new ActionBlackboard({ floor: 0.4 });
     const setHealthFloor = vi.fn(() => 7);
     const removeHealthFloor = vi.fn();
-    const executor = new ActionBlackboardOperationExecutor(
-      delegate,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      { read: () => 0, setHealthFloor, removeHealthFloor },
-    );
+    const executor = new ActionBlackboardOperationExecutor({
+      entityProperties: { read: () => 0, setHealthFloor, removeHealthFloor },
+    });
     const step = {
       kind: 'setHealthFloor' as const,
       parameters: {
@@ -579,9 +540,10 @@ describe('ActionBlackboardOperationExecutor', () => {
     };
     const context = { blackboard, actionOwnerId: 'enemy' };
 
-    expect(executor.execute(step, context)).toBe(true);
+    const data = createOperationData(step);
+    expect(executor.execute(step, context, data)).toBe(true);
     expect(setHealthFloor).toHaveBeenCalledWith('enemy', 'maxHealthRatio', Math.fround(0.4));
-    executor.end(step, context);
+    executor.end(step, undefined, data);
     expect(removeHealthFloor).toHaveBeenCalledWith('enemy', 7);
   });
 
@@ -602,16 +564,9 @@ describe('ActionBlackboardOperationExecutor', () => {
         vitals.requestHealthFloor(mode === 'maxHealthRatio' ? vitals.maxHealth * value : value),
       removeHealthFloor: (_entityId: string, handle: number) => vitals.removeHealthFloor(handle),
     });
-    const originalExecutor = new ActionBlackboardOperationExecutor(
-      delegate,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      ports(originalVitals),
-    );
+    const originalExecutor = new ActionBlackboardOperationExecutor({
+      entityProperties: ports(originalVitals),
+    });
     const step = {
       kind: 'setHealthFloor' as const,
       parameters: {
@@ -621,25 +576,18 @@ describe('ActionBlackboardOperationExecutor', () => {
       },
     };
     const context = { blackboard: new ActionBlackboard(), actionOwnerId: 'enemy' };
-    originalExecutor.execute(step, context);
+    const data = createOperationData(step);
+    originalExecutor.execute(step, context, data);
     const copied = createStateTestSession(
-      { vitals: originalVitals.runtimeState, actions: originalExecutor.runtimeState },
+      { vitals: originalVitals.runtimeState, actions: data },
       () => undefined,
     ).read();
     const restoredVitals = CombatVitals.bindRuntimeState(copied.vitals);
-    const restoredExecutor = new ActionBlackboardOperationExecutor(
-      delegate,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      ports(restoredVitals),
-      { state: copied.actions, programs: originalExecutor.programs },
-    );
+    const restoredExecutor = new ActionBlackboardOperationExecutor({
+      entityProperties: ports(restoredVitals),
+    });
 
-    restoredExecutor.end(step, context);
+    restoredExecutor.end(step, undefined, copied.actions);
 
     expect(restoredVitals.takeDamage(1000).currentHealth).toBe(0);
     expect(originalVitals.takeDamage(1000).currentHealth).toBe(400);
@@ -647,7 +595,7 @@ describe('ActionBlackboardOperationExecutor', () => {
 
   it('stores final and real heal event values independently', () => {
     const blackboard = new ActionBlackboard();
-    const executor = new ActionBlackboardOperationExecutor(delegate);
+    const executor = new ActionBlackboardOperationExecutor();
     executor.execute(
       {
         kind: 'storeEventHealValues',
@@ -686,10 +634,7 @@ describe('ActionBlackboardOperationExecutor', () => {
     'executes native %s action blackboard semantics',
     (operation, old, value, expected) => {
       const blackboard = new ActionBlackboard({ result: old });
-      const executor = new ActionBlackboardOperationExecutor({
-        execute: () => false,
-        evaluate: () => false,
-      });
+      const executor = new ActionBlackboardOperationExecutor();
 
       expect(
         executor.execute(
@@ -706,10 +651,7 @@ describe('ActionBlackboardOperationExecutor', () => {
 
   it('uses zero when the mutation target key is absent', () => {
     const blackboard = new ActionBlackboard();
-    const executor = new ActionBlackboardOperationExecutor({
-      execute: () => false,
-      evaluate: () => false,
-    });
+    const executor = new ActionBlackboardOperationExecutor();
 
     executor.execute(
       {
@@ -729,7 +671,7 @@ describe('ActionBlackboardOperationExecutor', () => {
   it('refreshes current Buff attribute modifiers after blackboard writes', () => {
     const refresh = vi.fn();
     const blackboard = new ActionBlackboard({ value: 1 });
-    const executor = new ActionBlackboardOperationExecutor(delegate);
+    const executor = new ActionBlackboardOperationExecutor();
 
     executor.execute(
       {
@@ -754,7 +696,7 @@ describe('ActionBlackboardOperationExecutor', () => {
     'calculates two explicit operands with native %s semantics',
     (operation, left, right, expected) => {
       const blackboard = new ActionBlackboard({ left });
-      const executor = new ActionBlackboardOperationExecutor(delegate);
+      const executor = new ActionBlackboardOperationExecutor();
 
       expect(
         executor.execute(
@@ -776,7 +718,7 @@ describe('ActionBlackboardOperationExecutor', () => {
 
   it('preserves IEEE division results for two-operand calculations', () => {
     const blackboard = new ActionBlackboard();
-    const executor = new ActionBlackboardOperationExecutor(delegate);
+    const executor = new ActionBlackboardOperationExecutor();
 
     executor.execute(
       {
@@ -809,7 +751,7 @@ describe('ActionBlackboardOperationExecutor', () => {
 
   it('keeps the executed add-then-multiply multiplier chain without following later writes', () => {
     const blackboard = new ActionBlackboard({ base: 0.4, bonus: 0.1, finalRate: 6 });
-    const executor = new ActionBlackboardOperationExecutor(delegate);
+    const executor = new ActionBlackboardOperationExecutor();
     executor.execute(
       {
         kind: 'calculateActionValue',
@@ -850,7 +792,7 @@ describe('ActionBlackboardOperationExecutor', () => {
   });
 
   it('rejects a missing calculation operand instead of using its serialized fallback', () => {
-    const executor = new ActionBlackboardOperationExecutor(delegate);
+    const executor = new ActionBlackboardOperationExecutor();
 
     expect(() =>
       executor.execute(
@@ -871,7 +813,7 @@ describe('ActionBlackboardOperationExecutor', () => {
   it('reads SkillSetting columns with midpoint-to-even rounding and skips invalid columns', () => {
     const blackboard = new ActionBlackboard({ evenColumn: 2.5, oddColumn: 3.5, invalid: 0 });
     const refresh = vi.fn();
-    const executor = new ActionBlackboardOperationExecutor(delegate);
+    const executor = new ActionBlackboardOperationExecutor();
 
     executor.execute(
       {
@@ -916,9 +858,9 @@ describe('ActionBlackboardOperationExecutor', () => {
   it('applies the recovered linear and saturating SkillSetting enhance formulas', () => {
     const reads: string[] = [];
     const blackboard = new ActionBlackboard();
-    const executor = new ActionBlackboardOperationExecutor(delegate, undefined, {
-      sourceId: 'akekuri',
-      read: sourceId => {
+    const executor = new ActionBlackboardOperationExecutor({
+      casterId: 'akekuri',
+      readSourceAttribute: sourceId => {
         reads.push(sourceId);
         return sourceId === 'akekuri' ? 2 : 3;
       },
@@ -952,15 +894,15 @@ describe('ActionBlackboardOperationExecutor', () => {
 
     expect(blackboard.getNumber('linear')).toBeCloseTo(15);
     expect(blackboard.getNumber('saturating')).toBeCloseTo(20);
-    expect(blackboard.getArtsIntensityFactor('linear')).toBeCloseTo(1.5);
-    expect(blackboard.getArtsIntensityFactor('saturating')).toBeCloseTo(2);
+    expect(blackboard.getArtsIntensityFactor('linear')?.multiplier).toBeCloseTo(1.5);
+    expect(blackboard.getArtsIntensityFactor('saturating')?.multiplier).toBeCloseTo(2);
     expect(reads).toEqual(['akekuri', 'party-member']);
   });
 
   it('保留技能表基础倍率，逐次记录实际乘数，零倍率与切面恢复不需要反除', () => {
-    const executor = new ActionBlackboardOperationExecutor(delegate, undefined, {
-      sourceId: 'caster',
-      read: () => 72,
+    const executor = new ActionBlackboardOperationExecutor({
+      casterId: 'caster',
+      readSourceAttribute: () => 72,
     });
     const context = { blackboard: new ActionBlackboard() };
     executor.execute(
@@ -992,19 +934,19 @@ describe('ActionBlackboardOperationExecutor', () => {
         },
         context,
       );
-    expect(context.blackboard.getArtsIntensityDetail('scale')).toMatchObject({
+    expect(context.blackboard.getArtsIntensityFactor('scale')).toMatchObject({
       baseValue: 1.6,
       multiplier: 1.72,
       intensity: 72,
     });
-    expect(context.blackboard.getArtsIntensityDetail('scale')?.additionalMultiplier).toBeCloseTo(
+    expect(context.blackboard.getArtsIntensityFactor('scale')?.additionalMultiplier).toBeCloseTo(
       2.6,
     );
     const restored = ActionBlackboard.bindRuntimeState(
       structuredClone(context.blackboard.runtimeState),
     );
-    expect(restored.getArtsIntensityDetail('scale')).toEqual(
-      context.blackboard.getArtsIntensityDetail('scale'),
+    expect(restored.getArtsIntensityFactor('scale')).toEqual(
+      context.blackboard.getArtsIntensityFactor('scale'),
     );
     const copied = { blackboard: restored.createLocalScope({}, true) };
     executor.execute(
@@ -1030,7 +972,7 @@ describe('ActionBlackboardOperationExecutor', () => {
       copied,
     );
     expect(copied.blackboard.getNumber('copy')).toBe(0);
-    expect(copied.blackboard.getArtsIntensityDetail('copy')).toMatchObject({
+    expect(copied.blackboard.getArtsIntensityFactor('copy')).toMatchObject({
       baseValue: 1.6,
       additionalMultiplier: 0,
     });
@@ -1045,13 +987,13 @@ describe('ActionBlackboardOperationExecutor', () => {
       },
       copied,
     );
-    expect(copied.blackboard.getArtsIntensityDetail('copy')).toBeUndefined();
+    expect(copied.blackboard.getArtsIntensityFactor('copy')).toBeUndefined();
   });
 
   it('treats an all-one enhanced skill-setting column as a factor, not the attack scale base', () => {
-    const executor = new ActionBlackboardOperationExecutor(delegate, undefined, {
-      sourceId: 'mifu',
-      read: () => 72,
+    const executor = new ActionBlackboardOperationExecutor({
+      casterId: 'mifu',
+      readSourceAttribute: () => 72,
     });
     const context = { blackboard: new ActionBlackboard({ scale: 6 }) };
     executor.execute(
@@ -1070,7 +1012,7 @@ describe('ActionBlackboardOperationExecutor', () => {
       },
       context,
     );
-    expect(context.blackboard.getArtsIntensityDetail('artsFactor')).toMatchObject({
+    expect(context.blackboard.getArtsIntensityFactor('artsFactor')).toMatchObject({
       baseValue: 1,
       multiplier: 1.72,
       unitEnhancementFactor: true,
@@ -1098,7 +1040,7 @@ describe('ActionBlackboardOperationExecutor', () => {
       },
       context,
     );
-    expect(context.blackboard.getArtsIntensityDetail('scale')).toMatchObject({
+    expect(context.blackboard.getArtsIntensityFactor('scale')).toMatchObject({
       baseValue: 6,
       multiplier: 1.72,
       additionalMultiplier: 1.5,
@@ -1107,7 +1049,7 @@ describe('ActionBlackboardOperationExecutor', () => {
   });
 
   it('reads hit state only from the executing skill', () => {
-    const executor = new ActionBlackboardOperationExecutor(delegate);
+    const executor = new ActionBlackboardOperationExecutor();
     const condition = { kind: 'skillHasHit' as const };
     const context = {
       blackboard: new ActionBlackboard(),
@@ -1120,7 +1062,7 @@ describe('ActionBlackboardOperationExecutor', () => {
   });
 
   it('compares dynamic action values with native float tolerance', () => {
-    const executor = new ActionBlackboardOperationExecutor(delegate);
+    const executor = new ActionBlackboardOperationExecutor();
     const context = { blackboard: new ActionBlackboard({ swordCount: 3 }) };
 
     expect(
@@ -1160,7 +1102,7 @@ describe('ActionBlackboardOperationExecutor', () => {
   });
 
   it('rejects a missing action value instead of silently choosing a branch', () => {
-    const executor = new ActionBlackboardOperationExecutor(delegate);
+    const executor = new ActionBlackboardOperationExecutor();
 
     expect(() =>
       executor.evaluate(
@@ -1175,11 +1117,29 @@ describe('ActionBlackboardOperationExecutor', () => {
     ).toThrow("action blackboard value 'missing' is missing");
   });
 
+  it('期望样本按施术者分流，Buff 来源优先，无需装配属性读取', () => {
+    const nextProbabilitySample = vi.fn(() => 0.2);
+    const executor = new ActionBlackboardOperationExecutor({
+      casterId: 'caster',
+      probabilitySamples: { nextProbabilitySample },
+    });
+    const condition = {
+      kind: 'probability',
+      probability: { kind: 'constant', value: 0.4 },
+    } as const;
+    const blackboard = new ActionBlackboard();
+    executor.evaluate(condition, { blackboard });
+    executor.evaluate(condition, { blackboard, buffSourceId: 'other' });
+    expect(nextProbabilitySample.mock.calls).toEqual([
+      [{ expectedSequenceId: 'caster' }],
+      [{ expectedSequenceId: 'other' }],
+    ]);
+  });
+
   it('evaluates probability with the native tolerance and an explicit sample stream', () => {
-    const executor = new ActionBlackboardOperationExecutor(
-      delegate,
-      new ExplicitProbabilitySampleSource([0.500009, 0.50002]),
-    );
+    const executor = new ActionBlackboardOperationExecutor({
+      probabilitySamples: new ExplicitProbabilitySampleSource([0.500009, 0.50002]),
+    });
     const condition = {
       kind: 'probability' as const,
       probability: { kind: 'constant' as const, value: 0.5 },
@@ -1188,10 +1148,11 @@ describe('ActionBlackboardOperationExecutor', () => {
     expect(executor.evaluate(condition, { blackboard: new ActionBlackboard() })).toBe(true);
     expect(executor.evaluate(condition, { blackboard: new ActionBlackboard() })).toBe(false);
 
-    const boundary = new ActionBlackboardOperationExecutor(
-      delegate,
-      new ExplicitProbabilitySampleSource([0.000020000001313746907, 0.50001002]),
-    );
+    const boundary = new ActionBlackboardOperationExecutor({
+      probabilitySamples: new ExplicitProbabilitySampleSource([
+        0.000020000001313746907, 0.50001002,
+      ]),
+    });
     const context = { blackboard: new ActionBlackboard() };
     // 相邻 float32 值能区分双精度容差和原生单精度相加。
     expect(
@@ -1208,10 +1169,9 @@ describe('ActionBlackboardOperationExecutor', () => {
   });
 
   it('resolves dynamic probabilities from the action blackboard', () => {
-    const executor = new ActionBlackboardOperationExecutor(
-      delegate,
-      new ExplicitProbabilitySampleSource([0.24]),
-    );
+    const executor = new ActionBlackboardOperationExecutor({
+      probabilitySamples: new ExplicitProbabilitySampleSource([0.24]),
+    });
 
     expect(
       executor.evaluate(
@@ -1226,7 +1186,7 @@ describe('ActionBlackboardOperationExecutor', () => {
 
   it('does not consume a random sample for a zero probability', () => {
     const samples = new ExplicitProbabilitySampleSource([0.2]);
-    const executor = new ActionBlackboardOperationExecutor(delegate, samples);
+    const executor = new ActionBlackboardOperationExecutor({ probabilitySamples: samples });
     const context = { blackboard: new ActionBlackboard() };
 
     expect(
@@ -1244,7 +1204,7 @@ describe('ActionBlackboardOperationExecutor', () => {
   });
 
   it('rejects positive probabilities without an explicit sample source', () => {
-    const executor = new ActionBlackboardOperationExecutor(delegate);
+    const executor = new ActionBlackboardOperationExecutor();
 
     expect(() =>
       executor.evaluate(
@@ -1254,12 +1214,12 @@ describe('ActionBlackboardOperationExecutor', () => {
     ).toThrow('probability requires an explicit probability sample source');
   });
 
-  it('recursively evaluates composite conditions through the executor chain', () => {
+  it('组合条件按顺序读取黑板和 Buff', () => {
     const evaluate = vi.fn(condition => condition.kind === 'buffStackCompare');
-    const executor = new ActionBlackboardOperationExecutor({
-      execute: () => false,
-      evaluate,
-    });
+    const executor = testCombatOperations(
+      { blackboard: new ActionBlackboardOperationExecutor() },
+      { execute: () => false, evaluate },
+    );
 
     expect(
       executor.evaluate(
@@ -1290,22 +1250,16 @@ describe('ActionBlackboardOperationExecutor', () => {
   });
 
   it('Deck 查询取首角色快照，属性保留 double 而黑板按 float 读取', () => {
-    const executor = new ActionBlackboardOperationExecutor(
-      delegate,
-      undefined,
-      undefined,
-      undefined,
-      {
-        queryTargets: (query, context) => [
-          { kind: 'spatialPoint', pointId: 1 },
-          ...(resolveDirectActionTargets(query, context) ?? []),
-        ],
-        resolve: id =>
-          id === 'caster'
-            ? { strength: 1000, agility: 1000.00002, intellect: 100, will: 100 }
-            : { strength: 20, agility: 10, intellect: 50, will: 100 },
-      },
-    );
+    const executor = new ActionBlackboardOperationExecutor({
+      queryTargets: (query, context) => [
+        { kind: 'spatialPoint', pointId: 1 },
+        ...(resolveDirectActionTargets(query, context) ?? []),
+      ],
+      readDeckAttributes: id =>
+        id === 'caster'
+          ? { strength: 1000, agility: 1000.00002, intellect: 100, will: 100 }
+          : { strength: 20, agility: 10, intellect: 50, will: 100 },
+    });
     const context = {
       blackboard: new ActionBlackboard({ value: 1000.00002 }),
       actionInputTargets: singleTargetList({ kind: 'operator' as const, operatorId: 'caster' }),

@@ -4,24 +4,73 @@ import type {
   ActionGraphResourceDefinition,
 } from '../../../packages/game-data-contract/src/actionGraph.ts';
 import {
-  validateGraphDataReferences,
+  graphDataNode,
+  graphDataReferenceType,
   graphDataExpression,
   isGraphDataReference,
 } from './actionGraphData.ts';
 
-/**
- * 图结构校验由生成器、编辑器和编译器共用。只读取引用，不展开程序。
- * 显式循环的 body 是子入口，重复次数属于运行状态；执行引用本身仍必须无环。
- */
+/** 按依赖在前的顺序返回节点。长转接链、宏调用链与动作序列都不占用调用栈。 */
+function dependencyOrder(edges: ReadonlyMap<string, readonly string[]>, cycle: string) {
+  const done = new Set<string>();
+  const visiting = new Set<string>();
+  const pending: string[] = [];
+  for (const root of edges.keys()) {
+    if (done.has(root)) continue;
+    pending.push(root);
+    while (pending.length) {
+      const id = pending.at(-1)!;
+      if (done.has(id)) {
+        pending.pop();
+        continue;
+      }
+      if (visiting.delete(id)) {
+        done.add(id);
+        pending.pop();
+        continue;
+      }
+      visiting.add(id);
+      for (const target of edges.get(id)!) {
+        if (visiting.has(target)) throw new Error(`${cycle}: ${target}`);
+        if (!done.has(target)) pending.push(target);
+      }
+    }
+  }
+  return done;
+}
+
+export function isActionGraphReference(value: object): value is ActionGraphReference {
+  return (
+    '$sequence' in value &&
+    Object.hasOwn(value, '$sequence') &&
+    Object.keys(value).length === 1 &&
+    (value.$sequence === null ||
+      (typeof value.$sequence === 'string' && value.$sequence.length > 0))
+  );
+}
+
+type GraphOwner = { readonly actionGraph?: ActionGraphDefinition | ActionGraphResourceDefinition };
+type GraphScope = { readonly path: string; readonly parameters?: ReadonlySet<string> };
+// 只在一次校验内复用结果。共享同一张图的不同宿主各自声明入口，不能按图跳过宿主。
+type OwnerStates = WeakMap<object, 'visiting' | 'complete'>;
+
+/** 每条数据线只解析一次。条件可以引用动作，其间接依赖也要参与动作环检查。 */
 export function validateActionGraph(
   graph: ActionGraphDefinition,
   entries: readonly ActionGraphReference[] = [],
-): ReadonlyMap<string, readonly (string | null)[]> {
-  validateGraphDataReferences(graph);
-  const edges = new Map<string, readonly (string | null)[]>();
-  // 调用方向与画布箭头不同：行为调用后续行为，数值消费者调用数值提供者。
-  // 两类节点必须放在同一张依赖图中检查，否则转接头形成的跨类型环会漏检。
-  const dependencies = new Map<string, string[]>();
+  scope?: GraphScope,
+) {
+  return validateGraph(graph, entries, new WeakMap(), scope);
+}
+
+function validateGraph(
+  graph: ActionGraphDefinition,
+  entries: readonly ActionGraphReference[],
+  owners: OwnerStates,
+  scope?: GraphScope,
+) {
+  const dataEdges = new Map<string, string[]>();
+  const dataCalls = new Map<string, string[]>();
   function reference(value: unknown, path: string): string | null {
     if (value !== null && (typeof value !== 'string' || !value))
       throw new Error(`${path}: invalid action graph reference`);
@@ -29,14 +78,15 @@ export function validateActionGraph(
       throw new Error(`${path}: missing action graph node: ${value}`);
     return value;
   }
-  function collect(value: unknown, path: string, targets: string[]): void {
+  function collect(value: unknown, path: string, data: string[], calls: string[]): void {
     if (!value || typeof value !== 'object') return;
     if ('actionGraph' in value) {
-      validateActionGraphOwner(value as { actionGraph: ActionGraphResourceDefinition }, path);
+      validateOwner(value as GraphOwner, path, owners);
       return;
     }
     if (isGraphDataReference(value)) {
-      targets.push(`data:${value.nodeId}`);
+      graphDataNode(graph, value.nodeId, graphDataReferenceType(value));
+      data.push(value.nodeId);
       return;
     }
     if (Object.hasOwn(value, '$sequence')) {
@@ -44,104 +94,92 @@ export function validateActionGraph(
       if (Object.keys(record).length !== 1)
         throw new Error(`${path}: action graph reference contains unexpected fields`);
       const target = reference(record.$sequence, path);
-      if (target !== null) targets.push(`action:${target}`);
+      if (target !== null) calls.push(target);
       return;
     }
-    for (const [key, item] of Object.entries(value)) collect(item, `${path}.${key}`, targets);
+    if (scope && 'kind' in value && value.kind === 'parameter') {
+      const name =
+        'parameter' in value && typeof value.parameter === 'string' ? value.parameter : '';
+      if (!scope.parameters)
+        throw new Error(
+          `${path}: parameter operand is only allowed inside a macro that declares it`,
+        );
+      if (!scope.parameters.has(name))
+        throw new Error(`${path}: undeclared macro parameter '${name}'`);
+      return;
+    }
+    for (const key of Object.keys(value)) {
+      const item = (value as Record<string, unknown>)[key];
+      if (item && typeof item === 'object') collect(item, `${path}.${key}`, data, calls);
+    }
   }
+  const name = scope?.path ?? 'graph';
   for (const [id, node] of Object.entries(graph.dataNodes ?? {})) {
-    const targets: string[] = [];
-    collect(node.expression, `data.${id}`, targets);
-    dependencies.set(`data:${id}`, targets);
+    const data: string[] = [],
+      calls: string[] = [];
+    collect(node.expression, `${name}.dataNodes.${id}`, data, calls);
+    dataEdges.set(id, data);
+    if (calls.length) dataCalls.set(id, calls);
   }
+  const dataOrder = dependencyOrder(dataEdges, 'recursive data graph');
+  // 常规数据只提供数值。仅对调用行为的条件，沿拓扑顺序传播实际入口。
+  function includeCalls(data: string[], calls: string[]) {
+    if (!dataCalls.size || !data.length) return calls;
+    const result = new Set(calls);
+    for (const input of data) for (const id of dataCalls.get(input) ?? []) result.add(id);
+    return [...result];
+  }
+  if (dataCalls.size)
+    for (const id of dataOrder) {
+      const calls = includeCalls(dataEdges.get(id)!, dataCalls.get(id) ?? []);
+      if (calls.length) dataCalls.set(id, calls);
+    }
+  const dependencies = new Map<string, string[]>();
   for (const [id, node] of Object.entries(graph.nodes)) {
     if (!id) throw new Error('action graph node identity must not be empty');
     if (node.action.kind === 'applyBuff' && 'definition' in node.action.parameters)
-      throw new Error(`graph.${id}: applyBuff must reference an owner Buff definition`);
-    const next = reference(node.next, `graph.${id}.next`);
-    const calls = next === null ? [] : [`action:${next}`];
-    // 宏身份绑定不是引用；实参仍然可能依赖本图的数据节点。
-    collect(
-      node.action.kind === 'callMacro' ? node.action.arguments : node.action,
-      `graph.${id}.action`,
-      calls,
-    );
-    edges.set(id, [next]);
-    dependencies.set(`action:${id}`, [...new Set(calls)]);
+      throw new Error(`${name}.${id}: applyBuff must reference an owner Buff definition`);
+    const next = reference(node.next, `${name}.${id}.next`);
+    const calls = next === null ? [] : [next],
+      data: string[] = [];
+    // 宏的身份映射是字典。只从实参的值读取本图依赖。
+    if (node.action.kind === 'callMacro') {
+      for (const [key, argument] of Object.entries(node.action.arguments ?? {}))
+        collect(argument, `${name}.${id}.arguments.${key}`, data, calls);
+    } else collect(node.action, `${name}.${id}.action`, data, calls);
+    dependencies.set(id, includeCalls(data, calls));
   }
-  entries.forEach((entry, index) => reference(entry.$sequence, `entries[${index}]`));
-  const complete = new Set<string>();
-  const visiting = new Set<string>();
-  for (const root of dependencies.keys()) {
-    const pending: { id: string | null; exit?: boolean }[] = [{ id: root }];
-    while (pending.length) {
-      const { id, exit } = pending.pop()!;
-      if (id === null || complete.has(id)) continue;
-      if (exit) {
-        visiting.delete(id);
-        complete.add(id);
-      } else {
-        if (visiting.has(id))
-          throw new Error(`recursive action graph: ${id.slice(id.indexOf(':') + 1)}`);
-        visiting.add(id);
-        pending.push({ id, exit: true });
-        for (const target of dependencies.get(id)!) pending.push({ id: target });
-      }
-    }
-  }
-  // 编译器按行为入口编译；经数值求值间接调用的行为也属于该入口的依赖。
-  for (const [id, targets] of edges) {
-    const actions = new Set(targets);
-    const seen = new Set<string>();
-    const pending = [...dependencies.get(`action:${id}`)!];
-    while (pending.length) {
-      const target = pending.pop()!;
-      if (target.startsWith('action:')) {
-        actions.add(target.slice('action:'.length));
-      } else if (!seen.has(target)) {
-        seen.add(target);
-        pending.push(...dependencies.get(target)!);
-      }
-    }
-    edges.set(id, [...actions]);
-  }
-  return edges;
+  entries.forEach((entry, index) =>
+    reference(entry.$sequence, scope?.parameters ? `${name}.entry` : `entries[${index}]`),
+  );
+  dependencyOrder(dependencies, 'recursive action graph');
+  return { dataOrder, dependencies };
 }
 
-/** 深遍历收集 parameter 操作数位置与形参名；不沿 $sequence 展开，结构内不会出现循环。 */
-function collectParameterOperands(
-  value: unknown,
-  path: string,
-  out: { path: string; parameter: string }[],
-): void {
-  if (!value || typeof value !== 'object') return;
-  if ('actionGraph' in value) return;
-  if (Array.isArray(value)) {
-    value.forEach((item, index) => collectParameterOperands(item, `${path}[${index}]`, out));
-    return;
-  }
-  const record = value as Record<string, unknown>;
-  if (record.kind === 'parameter') {
-    out.push({ path, parameter: typeof record.parameter === 'string' ? record.parameter : '' });
-    return;
-  }
-  for (const [key, item] of Object.entries(record))
-    if (record.kind !== 'callMacro' || key !== 'nodeBindings')
-      collectParameterOperands(item, `${path}.${key}`, out);
+/** 主图与宏图各自检查，宏调用图另行检查递归。返回的顺序供编译直接使用。 */
+export function validateActionGraphResource(
+  resource: ActionGraphResourceDefinition,
+  entries: readonly ActionGraphReference[] = [],
+) {
+  return validateResource(resource, entries, new WeakMap());
 }
 
-/** 分别校验主图和每张宏图；跨图只允许通过宏调用，宏调用不能递归。 */
-export function validateActionGraphResource(resource: ActionGraphResourceDefinition): void {
-  validateActionGraph(resource.main);
-  const dependencies = new Map<string, Set<string>>();
-  const inspect = (graph: ActionGraphDefinition, owner: string): Set<string> => {
-    const calls = new Set<string>();
+function validateResource(
+  resource: ActionGraphResourceDefinition,
+  entries: readonly ActionGraphReference[],
+  owners: OwnerStates,
+) {
+  const main = validateGraph(resource.main, entries, owners, { path: 'main' });
+  const macros = new Map<string, ReturnType<typeof validateActionGraph>>();
+  const dependencies = new Map<string, string[]>();
+  const inspect = (graph: ActionGraphDefinition, owner: string): string[] => {
+    const calls: string[] = [];
     for (const [id, node] of Object.entries(graph.nodes)) {
       if (node.action.kind !== 'callMacro') continue;
       const target = node.action.macroId;
       if (!Object.hasOwn(resource.macros, target))
         throw new Error(`${owner}.${id}: missing action graph macro: ${target}`);
-      calls.add(target);
+      calls.push(target);
       const bindings = node.action.nodeBindings;
       if (bindings !== undefined) {
         if (bindings === null || typeof bindings !== 'object' || Array.isArray(bindings))
@@ -170,31 +208,22 @@ export function validateActionGraphResource(resource: ActionGraphResourceDefinit
       for (const [name, operand] of Object.entries(provided)) {
         if (!declared.includes(name))
           throw new Error(`${owner}.${id}: unexpected argument '${name}' for macro '${target}'`);
-        const nested: { path: string; parameter: string }[] = [];
-        collectParameterOperands(
+        const expression =
           operand.kind === 'valueNode'
             ? graphDataExpression(graph, operand.nodeId, 'number')
-            : operand,
-          `${owner}.${id}.arguments.${name}`,
-          nested,
-        );
-        if (nested.length > 0)
+            : operand;
+        if (
+          typeof expression === 'object' &&
+          'kind' in expression &&
+          expression.kind === 'parameter'
+        )
           throw new Error(
-            `${nested[0]!.path}: macro arguments must not pass through parameter operands`,
+            `${owner}.${id}.arguments.${name}: macro arguments must not pass through parameter operands`,
           );
       }
     }
     return calls;
   };
-  const mainParameters: { path: string; parameter: string }[] = [];
-  for (const [id, node] of Object.entries(resource.main.nodes))
-    collectParameterOperands(node.action, `main.${id}.action`, mainParameters);
-  for (const [id, node] of Object.entries(resource.main.dataNodes ?? {}))
-    collectParameterOperands(node.expression, `main.dataNodes.${id}`, mainParameters);
-  if (mainParameters.length > 0)
-    throw new Error(
-      `${mainParameters[0]!.path}: parameter operand is only allowed inside a macro that declares it`,
-    );
   inspect(resource.main, 'main');
   for (const [id, macro] of Object.entries(resource.macros)) {
     if (!id) throw new Error('action graph macro identity must not be empty');
@@ -206,34 +235,26 @@ export function validateActionGraphResource(resource: ActionGraphResourceDefinit
       if (seen.has(name)) throw new Error(`macro.${id}.parameters: duplicate parameter '${name}'`);
       seen.add(name);
     });
-    const used: { path: string; parameter: string }[] = [];
-    for (const [nodeId, node] of Object.entries(macro.graph.nodes))
-      collectParameterOperands(node.action, `macro.${id}.${nodeId}.action`, used);
-    for (const [nodeId, node] of Object.entries(macro.graph.dataNodes ?? {}))
-      collectParameterOperands(node.expression, `macro.${id}.dataNodes.${nodeId}`, used);
-    for (const use of used)
-      if (!seen.has(use.parameter))
-        throw new Error(`${use.path}: undeclared macro parameter '${use.parameter}'`);
-    validateActionGraph(macro.graph, [macro.entry]);
+    macros.set(
+      id,
+      validateGraph(macro.graph, [macro.entry], owners, { path: `macro.${id}`, parameters: seen }),
+    );
     dependencies.set(id, inspect(macro.graph, `macro.${id}`));
   }
-  const complete = new Set<string>();
-  const visiting = new Set<string>();
-  const visit = (id: string): void => {
-    if (complete.has(id)) return;
-    if (visiting.has(id)) throw new Error(`recursive action graph macro: ${id}`);
-    visiting.add(id);
-    for (const target of dependencies.get(id)!) visit(target);
-    visiting.delete(id);
-    complete.add(id);
-  };
-  for (const id of dependencies.keys()) visit(id);
+  dependencyOrder(dependencies, 'recursive action graph macro');
+  return { main, macros };
 }
 
 /** 校验宿主的所有图入口均属于自己的图，包括嵌套 Buff、实体和养成效果。 */
-export function validateActionGraphOwner<
-  T extends { readonly actionGraph?: ActionGraphDefinition | ActionGraphResourceDefinition },
->(owner: T, path: string): void {
+export function validateActionGraphOwner<T extends GraphOwner>(owner: T, path: string): void {
+  validateOwner(owner, path, new WeakMap());
+}
+
+function validateOwner(owner: GraphOwner, path: string, owners: OwnerStates): void {
+  const state = owners.get(owner);
+  if (state === 'complete') return;
+  if (state === 'visiting') throw new Error(`${path}: recursive action graph owner`);
+  owners.set(owner, 'visiting');
   const entries: ActionGraphReference[] = [];
   const entryPaths: string[] = [];
   const pending: { value: unknown; path: string }[] = [{ value: owner, path: '' }];
@@ -241,26 +262,18 @@ export function validateActionGraphOwner<
   while (pending.length > 0) {
     const current = pending.pop()!;
     const value = current.value;
-    if (value === null || typeof value !== 'object' || seen.has(value)) continue;
-    seen.add(value);
+    if (value === null || typeof value !== 'object') continue;
     // 嵌套资源独立校验自身图，不能拿外层过渡图解析它的入口。
-    if (value !== owner && Object.hasOwn(value, 'actionGraph')) {
-      validateActionGraphOwner(
-        value as { readonly actionGraph: ActionGraphDefinition | ActionGraphResourceDefinition },
-        `${path}${current.path}`,
-      );
+    if (current.path !== '' && Object.hasOwn(value, 'actionGraph')) {
+      validateOwner(value as GraphOwner, `${path}${current.path}`, owners);
       continue;
     }
+    if (seen.has(value)) continue;
+    seen.add(value);
     if (Object.hasOwn(value, '$sequence')) {
-      const reference = value as Record<string, unknown>;
-      if (
-        Object.keys(reference).length !== 1 ||
-        (reference.$sequence !== null &&
-          (typeof reference.$sequence !== 'string' || reference.$sequence.length === 0))
-      ) {
+      if (!isActionGraphReference(value))
         throw new Error(`${path}${current.path}: invalid action graph reference`);
-      }
-      entries.push({ $sequence: reference.$sequence as string | null });
+      entries.push(value);
       entryPaths.push(current.path);
       continue;
     }
@@ -272,18 +285,18 @@ export function validateActionGraphOwner<
   if (owner.actionGraph === undefined) {
     if (entries.length > 0)
       throw new Error(`${path}${entryPaths[0]}: graph entry without an owning action graph`);
-    return;
+  } else {
+    try {
+      if ('main' in owner.actionGraph) validateResource(owner.actionGraph, entries, owners);
+      else validateGraph(owner.actionGraph, entries, owners);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      const entryMessage = message.replace(
+        /^entries\[(\d+)\]/,
+        (_, index: string) => entryPaths[Number(index)] ?? `entries[${index}]`,
+      );
+      throw new Error(entryMessage === message ? `${path}: ${message}` : `${path}${entryMessage}`);
+    }
   }
-  try {
-    const graph = 'main' in owner.actionGraph ? owner.actionGraph.main : owner.actionGraph;
-    if ('main' in owner.actionGraph) validateActionGraphResource(owner.actionGraph);
-    validateActionGraph(graph, entries);
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    const entryMessage = message.replace(
-      /^entries\[(\d+)\]/,
-      (_, index: string) => entryPaths[Number(index)] ?? `entries[${index}]`,
-    );
-    throw new Error(entryMessage === message ? `${path}: ${message}` : `${path}${entryMessage}`);
-  }
+  owners.set(owner, 'complete');
 }

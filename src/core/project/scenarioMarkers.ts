@@ -30,16 +30,21 @@ export function markerSupportsPreparation(kind: unknown): boolean {
   );
 }
 
-export function appendScenarioMarker(
+/** 同一编辑里的标记一次校验并追加，避免逐个复制整条时间轴。 */
+export function appendScenarioMarkers(
   scenario: ScenarioDocument,
-  marker: ScenarioMarkerDocument,
+  additions: readonly ScenarioMarkerDocument[],
 ): ScenarioDocument {
-  if (
-    !marker.id ||
-    scenario.markers.some(existing => existing.kind === marker.kind && existing.id === marker.id)
-  )
-    throw new Error(`invalid or duplicate ${marker.kind} marker id '${marker.id}'`);
-  return { ...scenario, markers: [...scenario.markers, marker] };
+  if (!additions.length) return scenario;
+  const key = (marker: ScenarioMarkerDocument) => marker.kind + ':' + marker.id;
+  const ids = new Set(scenario.markers.map(key));
+  for (const marker of additions) {
+    const id = key(marker);
+    if (!marker.id || ids.has(id))
+      throw new Error(`invalid or duplicate ${marker.kind} marker id '${marker.id}'`);
+    ids.add(id);
+  }
+  return { ...scenario, markers: [...scenario.markers, ...additions] };
 }
 
 export function hasOperatorOwner(
@@ -126,17 +131,6 @@ export function consumableInputs(scenario: ScenarioDocument, trackId: string | u
 
 export type ControlSwitchInput = ReturnType<typeof controlSwitchInputs>[number];
 export type TrackDodgeInput = ReturnType<typeof dodgeInputs>[number];
-
-/** 截取已经发生的闪避事实；保留 Dash，但不把尚未发生的成功声明带入历史。 */
-export function markerHistory(scenario: ScenarioDocument, boundary: number) {
-  return scenario.markers
-    .filter(marker => marker.frame < boundary)
-    .map(marker =>
-      marker.kind === 'dodge' && resolveDodgeMarkerLastInputFrame(marker) >= boundary
-        ? { ...marker, mode: { kind: 'dodge' as const } }
-        : marker,
-    );
-}
 
 /** 闪避标签所代表的最后一个输入帧；普通闪避只有 Dash，极限闪避还包含成功事实。 */
 export function resolveDodgeMarkerLastInputFrame(

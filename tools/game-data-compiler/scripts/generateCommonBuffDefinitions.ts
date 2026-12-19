@@ -1,3 +1,4 @@
+import { isMain } from './cli.ts';
 import type { GraphSharedEntityValueUsage } from '../src/compiler/optimization/graphValueOptimization.ts';
 import { createGraphSharedEntityValueUsageCollector } from '../src/compiler/optimization/graphValueOptimization.ts';
 import { compileEntityValueConsumers } from './compileEntityValueConsumers.ts';
@@ -24,6 +25,7 @@ import { GameplayTagRegistry } from '../src/source/nativeGameplayTags.ts';
 import { readGameplayTagPaths } from './generateOperatorActiveSkillRuntime.ts';
 import type { OperatorBuffDefinitions } from '../src/compiler/intermediateDefinitions.ts';
 import type { DefinitionOptimizationMode } from '../src/compiler/optimization/definitionOptimization.ts';
+import { assignGeneratedDamageStepKeys } from '../src/compiler/publication/definitionStepKeys.ts';
 import { finalizeCommonBuffDefinitions } from '../src/compiler/finalizeDefinitions.ts';
 import { readGeneratedTimeDilationPriorities } from '../src/compiler/catalogs/generatedTimeDilationCatalog.ts';
 
@@ -50,13 +52,13 @@ const scriptDirectory = path.dirname(fileURLToPath(import.meta.url));
  * 干员只负责暴露“使用了哪些公共 ID”；重复 ID 必须得到完全一致的定义，不能靠导入顺序覆盖。
  */
 export async function generateCommonBuffDefinitions(args: Arguments) {
+  const sources = new OperatorPlanningSources(args);
   const externalUsage =
-    args.optimization !== 'off' ? await compileEntityValueConsumers(args) : undefined;
+    args.optimization !== 'off' ? await compileEntityValueConsumers(args, sources) : undefined;
   const usage = externalUsage
     ? createGraphSharedEntityValueUsageCollector(externalUsage.commonAbilityEntityDefinitions)
     : undefined;
   if (externalUsage) usage!.addUsage(externalUsage);
-  const sources = new OperatorPlanningSources(args);
   const manifest = requireRecord(sources.readJson(args.manifest), args.manifest);
   const slugs = requireArray(manifest.operators, `${args.manifest}.operators`).map((value, index) =>
     requireNonEmptyString(
@@ -134,10 +136,8 @@ export function collectSystemBuffDefinitions(
     }),
     new Map(systemRootDeclarations.map(item => [item.buffId, item.owner] as const)),
     new Set(),
-    new GameplayTagRegistry(
-      sources?.gameplayTags(args.gameplayTagCatalog) ??
-        readGameplayTagPaths(args.gameplayTagCatalog),
-    ),
+    sources?.gameplayTagRegistry(args.gameplayTagCatalog) ??
+      new GameplayTagRegistry(readGameplayTagPaths(args.gameplayTagCatalog)),
     new Map(systemRootDeclarations.map(item => [item.buffId, item.source] as const)),
     new Set(),
     new Map(),
@@ -149,7 +149,16 @@ export function collectSystemBuffDefinitions(
   );
   const blocked = systemClosure.diagnostics.filter(item => item.status === 'blocked');
   if (blocked.length) throw new Error(`system Buff roots are blocked: ${JSON.stringify(blocked)}`);
-  collector.add('<system>', systemClosure.definitions);
+  // 系统根也可能由技能的投射物回调直接施加。与干员侧按相同的 Buff ID 和图内路径标注后再比较。
+  collector.add(
+    '<system>',
+    Object.fromEntries(
+      Object.entries(systemClosure.definitions).map(([id, definition]) => [
+        id,
+        assignGeneratedDamageStepKeys(definition, id),
+      ]),
+    ),
+  );
 }
 
 /** 只消费已经收齐的定义，不在渲染过程中追加资源。 */
@@ -254,7 +263,7 @@ function read(file: string): unknown {
   return JSON.parse(fs.readFileSync(file, 'utf8'));
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta.url)) {
   const values = new Map<string, string>();
   let check = false;
   const allowed = new Set([

@@ -1,12 +1,14 @@
 <script setup lang="ts">
-import { EaButton } from '@/design-system';
+import TimelineToggleRow from './TimelineToggleRow.vue';
+import { useTimelineEditorAccess } from '@/ui/timeline/timelineEditorAccess';
 import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import OperatorAvatar from '../../components/OperatorAvatar.vue';
 
+const { scenarioReadOnly } = useTimelineEditorAccess();
+
 const props = defineProps<{
   enabled: boolean;
-  readOnly?: boolean;
   operators: readonly { id: string | null; name: string; avatar: string | null }[];
 }>();
 const emit = defineEmits<{
@@ -30,11 +32,11 @@ function cancel(): void {
   draft.value = null;
   draggedId.value = null;
 }
-watch(() => [props.operators, props.enabled, props.readOnly], cancel);
+watch(() => [props.operators, props.enabled, scenarioReadOnly.value], cancel);
 onBeforeUnmount(cancel);
 
 function begin(event: PointerEvent, id: string | null): void {
-  if (event.button !== 0 || !event.isPrimary || props.readOnly || id === null) return;
+  if (event.button !== 0 || !event.isPrimary || scenarioReadOnly.value || id === null) return;
   event.preventDefault();
   capture = (event.currentTarget as HTMLElement).parentElement;
   if (!capture) return;
@@ -80,7 +82,7 @@ function finish(event: PointerEvent): void {
 }
 
 function keyboardMove(event: KeyboardEvent, index: number): void {
-  if (props.readOnly || !['ArrowLeft', 'ArrowRight'].includes(event.key)) return;
+  if (scenarioReadOnly.value || !['ArrowLeft', 'ArrowRight'].includes(event.key)) return;
   const next = index + (event.key === 'ArrowLeft' ? -1 : 1);
   if (!items.value[next]?.id) return;
   event.preventDefault();
@@ -95,11 +97,11 @@ function keyboardMove(event: KeyboardEvent, index: number): void {
 
 <template>
   <div class="header-more-checklist">
-    <EaButton
-      class="header-more-check-row header-more-tool-row"
-      :aria-pressed="enabled"
-      :disabled="readOnly"
+    <TimelineToggleRow
+      :checked="enabled"
+      :disabled="scenarioReadOnly"
       @click="emit('toggle')"
+      :label="t('timeline.header.comboSkillPriority')"
     >
       <svg
         class="header-more-tool-row__icon"
@@ -115,21 +117,8 @@ function keyboardMove(event: KeyboardEvent, index: number): void {
       >
         <path d="M4 6h16M4 12h12M4 18h8" />
       </svg>
-      <span class="header-more-tool-row__label">{{ t('timeline.header.comboSkillPriority') }}</span>
-      <svg
-        class="header-more-tool-row__check"
-        viewBox="0 0 16 16"
-        width="13"
-        height="13"
-        fill="none"
-        stroke="currentColor"
-        stroke-width="1.5"
-        aria-hidden="true"
-      >
-        <rect x="1" y="1" width="14" height="14" rx="2" />
-        <polyline v-if="enabled" points="3,8 6.5,11.5 13,4.5" />
-      </svg>
-    </EaButton>
+    </TimelineToggleRow>
+
     <div
       v-if="enabled"
       class="combo-priority__portraits"
@@ -146,7 +135,7 @@ function keyboardMove(event: KeyboardEvent, index: number): void {
         class="combo-priority__operator"
         :class="{ dragging: draggedId === operator.id && operator.id !== null }"
         :data-priority-index="index"
-        :disabled="readOnly || operator.id === null"
+        :disabled="scenarioReadOnly || operator.id === null"
         :title="operator.name"
         :aria-label="operator.name"
         @pointerdown="begin($event, operator.id)"

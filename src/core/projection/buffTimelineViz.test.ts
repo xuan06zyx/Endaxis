@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { CombatReceiptEntry } from '../combat/receipt/combatReceipt';
 import {
   findBuffTimelineSegmentForDamage,
+  indexBuffSegments,
   layoutBuffTimelineSegments,
   mergeOverlappingBuffTimelineSegments,
   projectBuffTimelineViz,
@@ -701,19 +702,27 @@ describe('projectBuffTimelineViz', () => {
     expect(findBuffTimelineSegmentForDamage(damage(5, 10), merged)?.layers).toBe(2);
     // 终结回调的来源可以不在最终阶段成员内，但原始窗口仍提供其图标身份。
     const terminal = findBuffTimelineSegmentForDamage(damage(5, 10, 2), merged);
+    const index = indexBuffSegments(merged);
+    for (const hit of [damage(1, 3), damage(1, 5), damage(3, 5), damage(3, 10), damage(5, 10, 2)]) {
+      expect(findBuffTimelineSegmentForDamage(hit, index.forDamage(hit))).toBe(
+        findBuffTimelineSegmentForDamage(hit, merged),
+      );
+    }
+    expect(index.get('enemy', 1)).toBe(index.get('enemy', 2));
+    expect(index.get('other', 2)).toHaveLength(0);
     expect(terminal?.startFrame).toBe(10);
     expect(terminal?.windows.some(window => window.instanceId === 2)).toBe(true);
   });
 
-  it('保留有时间间隔或只在边界相接的同 ID Buff 为独立窗口', () => {
+  it('战前相隔或只在边界相接的同 ID Buff 不互相借用详情窗口', () => {
     const segments = projectBuffTimelineViz(
       [
-        applied(0, 0, 'operator:1', 1, 1),
-        finished(1, 10, 'operator:1', 1),
-        applied(2, 10, 'operator:1', 2, 2),
-        finished(3, 20, 'operator:1', 2),
-        applied(4, 25, 'operator:1', 3, 3),
-        finished(5, 30, 'operator:1', 3),
+        applied(0, -30, 'operator:1', 1, 1),
+        finished(1, -20, 'operator:1', 1),
+        applied(2, -20, 'operator:1', 2, 2),
+        finished(3, -10, 'operator:1', 2),
+        applied(4, -5, 'operator:1', 3, 3),
+        finished(5, 0, 'operator:1', 3),
       ],
       40,
     );
@@ -724,11 +733,12 @@ describe('projectBuffTimelineViz', () => {
         segment.endFrame,
         segment.layers,
         segment.members[0]!.instanceId,
+        segment.windows.map(window => window.instanceId),
       ]),
     ).toEqual([
-      [0, 10, 1, 1],
-      [10, 20, 2, 2],
-      [25, 30, 3, 3],
+      [-30, -20, 1, 1, [1]],
+      [-20, -10, 2, 2, [2]],
+      [-5, 0, 3, 3, [3]],
     ]);
   });
 

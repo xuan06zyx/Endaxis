@@ -1,6 +1,5 @@
 import { operatorTimelineInteractions } from '../../../config/operatorTimelineInteractions.ts';
 import { abilityEntityPresentations } from '../../../config/abilityEntityPresentations.ts';
-import { parseReferenceAwareSkillActionGraphSource } from '../../source/referenceGraph.ts';
 import type { CompiledAbilityEntityTemplateCatalogSource } from '../../compiler/abilities/abilityEntityCatalog.ts';
 import { compileAbilityEntityTemplateCatalogSource } from '../../compiler/abilities/abilityEntityCatalog.ts';
 import { compileAbilityEntityDefinitionSource } from '../../compiler/abilities/abilityEntityDefinition.ts';
@@ -8,11 +7,17 @@ import {
   compileTargetGroupAbilityEntityQuerySource,
   compileTargetReferenceAbilityEntityQuerySource,
 } from '../../compiler/abilities/abilityEntityQuery.ts';
-import { readActionGraphChain } from '../../compiler/actions/actionGraphBuilder.ts';
+import { BUFF_ACTION_CONTEXT } from '../../compiler/combatProjectionCommon.ts';
+import type { CompiledBuffStepSource } from '../../compiler/actions/combatActionProjectionTypes.ts';
+import {
+  createActionGraphBuilder,
+  readActionGraphChain,
+} from '../../compiler/actions/actionGraphBuilder.ts';
 import type { CompiledBuffDefinitionSource } from '../../compiler/buffs/buffProjectionTypes.ts';
 import { collectBuffRuntimeClosure } from '../../compiler/buffs/buffReferenceClosure.ts';
 import { collectCombatInvisibleBuffClosureIds } from '../../compiler/buffs/combatInvisibleBuffClosure.ts';
 import {
+  type BuffProjectileApplication,
   compileStandardStumpBuffClosure,
   planStandardStumpBuffPruning,
 } from '../../compiler/buffs/standardStumpBuffClosure.ts';
@@ -37,11 +42,14 @@ import type {
   SkillType,
 } from '../../compiler/intermediateDefinitions.ts';
 import { assignGeneratedDamageStepKeys } from '../../compiler/publication/definitionStepKeys.ts';
-import { imageRefFromPath } from '../../compiler/publication/imageResources.ts';
+import { imageRefFromPath } from '../../../../../src/core/game-data/imageCatalog.ts';
 import {
   collectCompiledAbilityEntitySpawns,
   collectCompiledBuffApplications,
-  collectCompiledBuffCapturedTargetGroups,
+  mergeCapturedBuffTargetGroups,
+  resolveCompiledBuffTargets,
+  type FixedBuffTarget,
+  type CompiledAbilityEntitySpawnReference,
   collectCompiledBuffIdentityReadIds,
   collectCompiledBuffIds,
   collectCompiledDefaultKeywordCarrierIds,
@@ -64,6 +72,7 @@ import {
 import {
   compileOperatorPotentialDefinition,
   compileOperatorTalentDefinition,
+  talentEffectIds,
 } from './progressionDefinition.ts';
 import type { compileOperatorFoundationSource } from './sourceClosure.ts';
 
@@ -98,8 +107,6 @@ export interface OperatorDefinitionAssemblyInput {
   > & {
     readonly startSkill: NonNullable<OperatorDefinitionAssemblyInput['dodgeSkill']>;
   };
-  readonly talentBindings: readonly { readonly index: number }[];
-  readonly potentialBindings: readonly { readonly level: number }[];
   readonly entityCatalog: CompiledAbilityEntityTemplateCatalogSource;
   /** Buff 动作可能在主动技能规划之后才暴露实体；按发现的精确 ID 读取，不预载无关模板。 */
   readonly loadAbilityEntity?: (id: string) => unknown;
@@ -170,23 +177,6 @@ export interface OperatorDefinitionAssemblyInput {
 export function assembleOperatorDefinition(input: OperatorDefinitionAssemblyInput) {
   const { foundation } = input;
   const { skillLibrary, progression } = foundation;
-  const nativeTalentIndices = [
-    ...new Set(
-      progression.talentNodes.flatMap(node =>
-        node.nodeType === 'passiveSkill' ? [node.passiveSkill.index] : [],
-      ),
-    ),
-  ].sort();
-  requireExactIdentities(
-    nativeTalentIndices,
-    input.talentBindings.map(item => item.index),
-    'talents',
-  );
-  requireExactIdentities(
-    progression.potential.unlocks.map(item => item.level),
-    input.potentialBindings.map(item => item.level),
-    'potentials',
-  );
   const compiledDefinitions = new Map<string, CompiledOperatorActiveSkillRuntimeDefinitionSource>();
   for (const item of input.activeSkills) {
     if (compiledDefinitions.has(item.definition.key))
@@ -200,11 +190,8 @@ export function assembleOperatorDefinition(input: OperatorDefinitionAssemblyInpu
       assignGeneratedDamageStepKeys(item.definition, item.definition.key),
     );
   }
-  requireExactIdentities(
-    skillLibrary.activeSkills.entries.map(item => item.key),
-    [...compiledDefinitions.keys()],
-    'skills',
-  );
+  if (compiledDefinitions.size !== skillLibrary.activeSkills.entries.length)
+    throw new Error('skills: complete unique bindings are required');
   const combatSkills = [
     ...input.activeSkills,
     ...(input.dodgeSkill === undefined ? [] : [input.dodgeSkill]),
@@ -216,53 +203,46 @@ export function assembleOperatorDefinition(input: OperatorDefinitionAssemblyInpu
     skillLibrary.skillGroups,
     new Set(input.runtimeReplacementSkillKeys ?? []),
   );
-  const talentPassivePlans = input.talentBindings.map(binding => {
-    const effectIds = progression.talentNodes
-      .filter(node => node.nodeType === 'passiveSkill' && node.passiveSkill.index === binding.index)
-      .sort((left, right) => left.passiveSkill.level - right.passiveSkill.level)
-      .map(node => node.talentEffectId);
-    return compileOperatorUpgradePassiveSkills(
+  // 槽位直接使用养成表的身份。缺号时不能把后续等级向前错配。
+  const talentIndices = [
+    ...new Set(
+      progression.talentNodes.flatMap(node =>
+        node.nodeType === 'passiveSkill' ? [node.passiveSkill.index] : [],
+      ),
+    ),
+  ].sort((a, b) => a - b);
+  const unlocks = [...progression.potential.unlocks].sort((a, b) => a.level - b.level);
+  const compilePassives = (
+    effectIds: readonly string[],
+    requests: readonly PassiveSkillCompileRequestSource[],
+  ) =>
+    compileOperatorUpgradePassiveSkills(
       effectIds,
-      progression.talentPassiveSkillRequests,
+      requests,
       input.passiveSkills.definitions,
       input.gameplayTagRegistry,
       input.predefinedTagQueries,
       input.passiveSkillExtensions,
+    );
+  const talentPlans = talentIndices.map((index, slot) => {
+    if (index !== slot) throw new Error(`talents: expected index ${slot}, received ${index}`);
+    return compilePassives(
+      talentEffectIds(progression, index),
+      progression.talentPassiveSkillRequests,
     );
   });
-  const potentialPassivePlans = input.potentialBindings.map(binding => {
-    const effectIds = progression.potential.unlocks
-      .filter(unlock => unlock.level === binding.level)
-      .map(unlock => unlock.effectId);
-    return compileOperatorUpgradePassiveSkills(
-      effectIds,
-      progression.potentialPassiveSkillRequests,
-      input.passiveSkills.definitions,
-      input.gameplayTagRegistry,
-      input.predefinedTagQueries,
-      input.passiveSkillExtensions,
-    );
+  const potentialPlans = unlocks.map(({ level, effectId }, slot) => {
+    if (level !== slot + 1)
+      throw new Error(`potentials: expected level ${slot + 1}, received ${level}`);
+    return compilePassives([effectId], progression.potentialPassiveSkillRequests);
   });
   const basePassivePlans = (input.basePassiveSkillRequests ?? []).map(request =>
-    compileOperatorUpgradePassiveSkills(
-      [request.originId],
-      [request],
-      input.passiveSkills.definitions,
-      input.gameplayTagRegistry,
-      input.predefinedTagQueries,
-      input.passiveSkillExtensions,
-    ),
+    compilePassives([request.originId], [request]),
   );
-  const installedPassiveSkillSourcePaths = new Set([
-    ...basePassivePlans.flatMap(plan => plan.handledSourcePaths),
-    ...talentPassivePlans.flatMap(plan => plan.handledSourcePaths),
-    ...potentialPassivePlans.flatMap(plan => plan.handledSourcePaths),
-  ]);
-  const passiveSkillKeys = new Set([
-    ...basePassivePlans.flatMap(plan => plan.definitions.map(definition => definition.key)),
-    ...talentPassivePlans.flatMap(plan => plan.definitions.map(definition => definition.key)),
-    ...potentialPassivePlans.flatMap(plan => plan.definitions.map(definition => definition.key)),
-  ]);
+  const plans = [...basePassivePlans, ...talentPlans, ...potentialPlans];
+  const installedPassiveSkillSourcePaths = new Set(plans.flatMap(plan => plan.handledSourcePaths));
+  const passives = plans.flatMap(plan => plan.definitions);
+  const passiveSkillKeys = new Set(passives.map(definition => definition.key));
   const runtimeReplacementSkillKeys = new Set(input.runtimeReplacementSkillKeys ?? []);
   const knownSkillKeys = new Set(skillLibrary.activeSkills.entries.map(skill => skill.key));
   for (const key of runtimeReplacementSkillKeys) {
@@ -281,30 +261,16 @@ export function assembleOperatorDefinition(input: OperatorDefinitionAssemblyInpu
     installedPassiveSkillSourcePaths,
     passiveSkillKeys,
   };
-  const talents = input.talentBindings.map((binding, index) => {
-    const definition = compileOperatorTalentDefinition(progression, binding, context);
-    const plan = talentPassivePlans[index]!;
-    const passiveSkills = plan.definitions;
-    return {
-      ...definition,
-      ...(passiveSkills.length ? { passiveSkills } : {}),
-    };
-  });
-  const potentials = input.potentialBindings.map((binding, index) => {
-    const definition = compileOperatorPotentialDefinition(progression, binding, context);
-    const plan = potentialPassivePlans[index]!;
-    const passiveSkills = plan.definitions;
-    return {
-      ...definition,
-      ...(passiveSkills.length ? { passiveSkills } : {}),
-    };
-  });
+  const talents = talentPlans.map(({ definitions }, index) => ({
+    ...compileOperatorTalentDefinition(progression, { index }, context),
+    ...(definitions.length ? { passiveSkills: definitions } : {}),
+  }));
+  const potentials = potentialPlans.map(({ definitions }, index) => ({
+    ...compileOperatorPotentialDefinition(progression, unlocks[index]!, context),
+    ...(definitions.length ? { passiveSkills: definitions } : {}),
+  }));
   const bindings = new Map<string, Set<string>>();
-  const addEntityBinding = (spawn: {
-    readonly abilityEntityId: string;
-    readonly skillId?: string;
-    readonly sourcePath: string;
-  }) => {
+  const addEntityBinding = (spawn: CompiledAbilityEntitySpawnReference) => {
     const skillIds = bindings.get(spawn.abilityEntityId) ?? new Set<string>();
     const added =
       !bindings.has(spawn.abilityEntityId) ||
@@ -313,28 +279,25 @@ export function assembleOperatorDefinition(input: OperatorDefinitionAssemblyInpu
     bindings.set(spawn.abilityEntityId, skillIds);
     return added;
   };
+  const skillDefinitions = combatSkills.map(item => item.definition);
   for (const spawn of combatSkills.flatMap(item => item.abilityEntitySpawns)) {
     addEntityBinding(spawn);
   }
   // 已编译回调也属于技能依赖：事件监听器等叶内子序列可能创建实体。
-  for (const spawn of collectCompiledAbilityEntitySpawns([
-    ...combatSkills.map(item => item.definition),
-    ...basePassivePlans.flatMap(plan => plan.definitions),
-    ...talentPassivePlans.flatMap(plan => plan.definitions),
-    ...potentialPassivePlans.flatMap(plan => plan.definitions),
-  ])) {
+  for (const spawn of collectCompiledAbilityEntitySpawns([...skillDefinitions, ...passives])) {
     addEntityBinding(spawn);
   }
+  const upgradeBuffIds = [
+    ...progression.compiledEffectBundles.flatMap(bundle =>
+      bundle.entries.flatMap(entry => (entry.kind === 'buff' ? [entry.buffId] : [])),
+    ),
+    ...[...talentPlans, ...potentialPlans, ...basePassivePlans].flatMap(plan => plan.buffIds),
+  ];
   const baseRoots = [
     ...new Set([
       ...combatSkills.flatMap(item => item.runtimeBuffIds),
       ...(input.dashBuffs ?? []).map(item => item.buffId),
-      ...progression.compiledEffectBundles.flatMap(bundle =>
-        bundle.entries.flatMap(entry => (entry.kind === 'buff' ? [entry.buffId] : [])),
-      ),
-      ...talentPassivePlans.flatMap(plan => plan.buffIds),
-      ...potentialPassivePlans.flatMap(plan => plan.buffIds),
-      ...basePassivePlans.flatMap(plan => plan.buffIds),
+      ...upgradeBuffIds,
       ...collectCompiledBuffIds(input.comboSkillConditions ?? []),
     ]),
   ];
@@ -343,29 +306,49 @@ export function assembleOperatorDefinition(input: OperatorDefinitionAssemblyInpu
     Record<string, ReturnType<typeof compileAbilityEntityDefinitionSource>>
   > = {};
   let entityCatalog = input.entityCatalog;
-  let roots = baseRoots;
+  const dashBlackboards = new Map(
+    (input.dashBuffs ?? []).map(item => [item.buffId, item.blackboard] as const),
+  );
+  function compileBoundEntities(excluded?: ReadonlySet<string>) {
+    const visualOnly = excluded ?? new Set<string>();
+    return Object.fromEntries(
+      [...bindings].map(([id, keys]) => {
+        const template = entityCatalog.byId.get(id);
+        if (!template) throw new Error(`missing AbilityEntity ${id}`);
+        const skillIds = [...keys];
+        const definition = compileAbilityEntityDefinitionSource(
+          template,
+          skillIds,
+          input.loadSkill,
+          visualOnly,
+          input.gameplayTagRegistry,
+          skillId =>
+            input.createAbilityEntityProjectionExtensions?.(
+              skillId,
+              input.loadSkill(skillId),
+              visualOnly,
+            ) ?? {},
+          { catalog: entityCatalog, gameplayTagRegistry: input.gameplayTagRegistry },
+          skillId => input.nativeMissingBlackboardZeroKeys?.get(skillId) ?? new Set(),
+          input.predefinedTagQueries,
+        );
+        // 依赖收集阶段保留所有创建动作，裁剪后才确定伤害步骤身份。
+        return [
+          id,
+          excluded === undefined
+            ? definition
+            : assignGeneratedDamageStepKeys(definition, `${id}:${skillIds.join('|')}`),
+        ];
+      }),
+    );
+  }
   let preliminaryBuffSources: ReadonlyMap<string, BuffRuntimeSource> = new Map();
   let changed = true;
-  const visitedBuffProjectileSkills = new Set<string>();
-  function bindProjectileCallbackEntities(skillId: string): boolean {
-    if (visitedBuffProjectileSkills.has(skillId)) return false;
-    visitedBuffProjectileSkills.add(skillId);
-    const graph = parseReferenceAwareSkillActionGraphSource(input.loadSkill(skillId), skillId, {});
-    let added = false;
-    for (const timeline of graph.actionGroup.timelineActions) {
-      for (const node of collectNativeActionNodes(timeline.sequence)) {
-        if (!node.metadata.enabled || node.body.kind !== 'leaf') continue;
-        const leaf = node.body.value;
-        if (leaf.family === 'abilityEntity' && leaf.action.kind === 'abilityEntitySpawn')
-          added = addEntityBinding({ ...leaf.action, sourcePath: node.sourcePath }) || added;
-        if (leaf.family === 'projectile')
-          for (const callback of leaf.action.callbacks)
-            if (callback.enabled && callback.skillId)
-              added = bindProjectileCallbackEntities(callback.skillId) || added;
-      }
-    }
-    return added;
-  }
+  // Buff 发射的投射物与普通技能共用回调投影。保留施加对象、来源和内嵌子技能，
+  // 让下轮闭包能沿实际创建动作继续查找 Buff 和能力实体。
+  const buffLaunches: CompiledBuffStepSource[] = [];
+  const visitedLaunches = new Set<string>();
+  const projectileApplications = new Map<string, BuffProjectileApplication[]>();
   while (changed) {
     changed = false;
     if (input.loadAbilityEntity !== undefined) {
@@ -383,47 +366,28 @@ export function assembleOperatorDefinition(input: OperatorDefinitionAssemblyInpu
         }
       }
     }
-    preliminaryAbilityEntityDefinitions = Object.fromEntries(
-      [...bindings].map(([id, skillIds]) => {
-        const template = entityCatalog.byId.get(id);
-        if (!template) throw new Error(`missing AbilityEntity ${id}`);
-        return [
-          id,
-          compileAbilityEntityDefinitionSource(
-            template,
-            [...skillIds],
-            input.loadSkill,
-            new Set(),
-            input.gameplayTagRegistry,
-            skillId =>
-              input.createAbilityEntityProjectionExtensions?.(
-                skillId,
-                input.loadSkill(skillId),
-                new Set(),
-              ) ?? {},
-            { catalog: entityCatalog, gameplayTagRegistry: input.gameplayTagRegistry },
-            skillId => input.nativeMissingBlackboardZeroKeys?.get(skillId) ?? new Set(),
-            input.predefinedTagQueries,
-          ),
-        ];
-      }),
-    );
+    preliminaryAbilityEntityDefinitions = compileBoundEntities();
     for (const spawn of collectCompiledAbilityEntitySpawns(preliminaryAbilityEntityDefinitions)) {
       changed = addEntityBinding(spawn) || changed;
     }
-    roots = [
-      ...new Set([...baseRoots, ...collectCompiledBuffIds(preliminaryAbilityEntityDefinitions)]),
+    const roots = [
+      ...new Set([
+        ...baseRoots,
+        ...collectCompiledBuffIds([preliminaryAbilityEntityDefinitions, buffLaunches]),
+      ]),
     ];
     preliminaryBuffSources = collectBuffRuntimeClosure(
       roots,
       input.loadBuff,
       globalBuffCatalog,
       collectCompiledDefaultKeywordCarrierIds([
-        ...combatSkills.map(item => item.definition),
+        ...skillDefinitions,
         preliminaryAbilityEntityDefinitions,
+        buffLaunches,
       ]),
-      new Map((input.dashBuffs ?? []).map(item => [item.buffId, item.blackboard] as const)),
+      dashBlackboards,
     );
+    let compileLaunch: CombatActionProjectionExtensionsSource['compileProjectileLaunch'];
     for (const source of preliminaryBuffSources.values()) {
       const sequences = [
         ...(buffShowsTimelineActions(source)
@@ -464,11 +428,39 @@ export function assembleOperatorDefinition(input: OperatorDefinitionAssemblyInpu
           if (
             node.metadata.enabled &&
             node.body.kind === 'leaf' &&
-            node.body.value.family === 'projectile'
-          )
-            for (const callback of node.body.value.action.callbacks)
-              if (callback.enabled && callback.skillId)
-                changed = bindProjectileCallbackEntities(callback.skillId) || changed;
+            node.body.value.family === 'projectile' &&
+            !visitedLaunches.has(node.sourcePath)
+          ) {
+            visitedLaunches.add(node.sourcePath);
+            compileLaunch ??= input.createBuffProjectionExtensions?.(
+              preliminaryBuffSources,
+              new Set(),
+            )?.compileProjectileLaunch;
+            if (!compileLaunch)
+              throw new Error(`${node.sourcePath}: missing Buff projectile projection`);
+            const launches = compileLaunch(node.body.value.action, node.sourcePath, {
+              ...BUFF_ACTION_CONTEXT,
+              graph: createActionGraphBuilder<CompiledBuffStepSource>(),
+              abilityEntityQueries: {
+                catalog: entityCatalog,
+                gameplayTagRegistry: input.gameplayTagRegistry,
+              },
+            });
+            for (const spawn of collectCompiledAbilityEntitySpawns(launches))
+              addEntityBinding(spawn);
+            for (const launch of launches) {
+              const entries = projectileApplications.get(source.graph.buffId) ?? [];
+              for (const application of collectCompiledBuffApplications(launch)) {
+                entries.push({
+                  ...application,
+                  projectileSource: launch.parameters.source ?? 'actionSource',
+                });
+              }
+              projectileApplications.set(source.graph.buffId, entries);
+              buffLaunches.push(launch);
+              changed = true;
+            }
+          }
           if (
             node.metadata.enabled &&
             node.body.kind === 'forEach' &&
@@ -566,7 +558,8 @@ export function assembleOperatorDefinition(input: OperatorDefinitionAssemblyInpu
   const preliminaryEntityBuffIds = collectCompiledBuffIds(preliminaryAbilityEntityDefinitions);
   const programBuffIdentityReads = collectCompiledBuffIdentityReadIds([
     preliminaryAbilityEntityDefinitions,
-    ...combatSkills.map(item => item.definition),
+    buffLaunches,
+    ...skillDefinitions,
     talents,
     potentials,
     ...basePassivePlans.flatMap(plan => plan.definitions),
@@ -587,41 +580,16 @@ export function assembleOperatorDefinition(input: OperatorDefinitionAssemblyInpu
       observedBuffIds,
     ),
   );
-  const compiledAbilityEntityDefinitions = Object.fromEntries(
-    [...bindings].map(([id, skillIds]) => {
-      const template = entityCatalog.byId.get(id);
-      if (!template) throw new Error(`missing AbilityEntity ${id}`);
-      return [
-        id,
-        assignGeneratedDamageStepKeys(
-          compileAbilityEntityDefinitionSource(
-            template,
-            [...skillIds],
-            input.loadSkill,
-            entityVisualOnlyBuffIds,
-            input.gameplayTagRegistry,
-            skillId =>
-              input.createAbilityEntityProjectionExtensions?.(
-                skillId,
-                input.loadSkill(skillId),
-                entityVisualOnlyBuffIds,
-              ) ?? {},
-            { catalog: entityCatalog, gameplayTagRegistry: input.gameplayTagRegistry },
-            skillId => input.nativeMissingBlackboardZeroKeys?.get(skillId) ?? new Set(),
-            input.predefinedTagQueries,
-          ),
-          `${id}:${[...skillIds].join('|')}`,
-        ),
-      ];
-    }),
-  );
-  roots = [...new Set([...baseRoots, ...collectCompiledBuffIds(compiledAbilityEntityDefinitions)])];
+  const compiledAbilityEntityDefinitions = compileBoundEntities(entityVisualOnlyBuffIds);
+  const roots = [
+    ...new Set([...baseRoots, ...collectCompiledBuffIds(compiledAbilityEntityDefinitions)]),
+  ];
   const provenDefaultKeywordCarrierRootIds = collectCompiledDefaultKeywordCarrierIds([
-    ...combatSkills.map(item => item.definition),
+    ...skillDefinitions,
     compiledAbilityEntityDefinitions,
+    buffLaunches,
   ]);
-  type FixedBuffTarget = 'caster' | 'enemy' | 'currentAbilityEntity';
-  const rootBuffOwnerTargets = new Map<string, 'caster' | 'enemy' | 'currentAbilityEntity'>();
+  const rootBuffOwnerTargets = new Map<string, FixedBuffTarget>();
   const rootBuffOwnerTargetConflicts = new Set<string>();
   const rootBuffSourceTargets = new Map<string, FixedBuffTarget>();
   const rootBuffSourceTargetConflicts = new Set<string>();
@@ -644,14 +612,7 @@ export function assembleOperatorDefinition(input: OperatorDefinitionAssemblyInpu
     registerRootBuffTarget(rootBuffSourceTargets, rootBuffSourceTargetConflicts, buffId, target);
   // 养成 AddBuff 与被动 SkillData 的 enableSequence 都明确安装到当前干员；它们不是
   // 主动技能动作树中的 applyBuff，因此必须在闭包入口单独提供宿主种类证据。
-  for (const buffId of [
-    ...progression.compiledEffectBundles.flatMap(bundle =>
-      bundle.entries.flatMap(entry => (entry.kind === 'buff' ? [entry.buffId] : [])),
-    ),
-    ...talentPassivePlans.flatMap(plan => plan.buffIds),
-    ...potentialPassivePlans.flatMap(plan => plan.buffIds),
-    ...basePassivePlans.flatMap(plan => plan.buffIds),
-  ]) {
+  for (const buffId of upgradeBuffIds) {
     registerRootBuffOwner(buffId, 'caster');
     registerRootBuffSource(buffId, 'caster');
   }
@@ -660,39 +621,16 @@ export function assembleOperatorDefinition(input: OperatorDefinitionAssemblyInpu
     registerRootBuffOwner(application.buffId, 'caster');
     registerRootBuffSource(application.buffId, 'caster');
   }
-  for (const application of collectCompiledBuffApplications([
-    ...combatSkills.map(item => item.definition),
+  const applications = collectCompiledBuffApplications([
+    ...skillDefinitions,
     compiledAbilityEntityDefinitions,
     input.comboSkillConditions ?? [],
-  ])) {
-    // 编译后的 `caster` 在 Buff 生命周期中绑定实际 Buff 宿主。所有干员集合目标都会
-    // 为每个命中的干员各建一份实例，因此其固定宿主种类同样是 operator/caster；
-    // 这不表示原施法者独占该 Buff，也不会丢掉运行时逐实例 owner 身份。
-    const target =
-      application.target === 'enemy'
-        ? ('enemy' as const)
-        : application.target === 'currentAbilityEntity'
-          ? ('currentAbilityEntity' as const)
-          : application.target === 'caster' ||
-              application.target === 'controlledOperator' ||
-              application.target === 'party' ||
-              application.target === 'partyExceptCaster' ||
-              application.target === 'partyExceptCasterAndSameCharacterType' ||
-              application.target === 'casterAndControlledOperator' ||
-              application.target === 'casterAndLowestHealthRatioOperatorExceptCaster'
-            ? ('caster' as const)
-            : null;
+  ]);
+  for (const application of applications) {
+    const { target, source } = resolveCompiledBuffTargets(application, 'caster');
     // 动态目标不影响来源的确定性；两种绑定必须独立收集。
-    if (target !== null) registerRootBuffOwner(application.buffId, target);
-    const source =
-      application.source === 'enemy'
-        ? ('enemy' as const)
-        : application.source === 'currentAbilityEntity'
-          ? ('currentAbilityEntity' as const)
-          : application.source === undefined || application.source === 'caster'
-            ? ('caster' as const)
-            : null;
-    if (source !== null) registerRootBuffSource(application.buffId, source);
+    if (target !== undefined) registerRootBuffOwner(application.buffId, target);
+    if (source !== undefined) registerRootBuffSource(application.buffId, source);
   }
   let skillSlotReplacements: ReadonlyMap<string, readonly SkillBuffSlotReplacement[]> = new Map();
   const buffClosure = compileStandardStumpBuffClosure(
@@ -731,14 +669,14 @@ export function assembleOperatorDefinition(input: OperatorDefinitionAssemblyInpu
     input.gameplayTagRegistry,
     rootBuffSourceTargets,
     provenDefaultKeywordCarrierRootIds,
-    collectCompiledBuffCapturedTargetGroups([
-      ...combatSkills.map(item => item.definition),
-      compiledAbilityEntityDefinitions,
-      input.comboSkillConditions ?? [],
+    mergeCapturedBuffTargetGroups([
+      ...applications,
+      ...[...projectileApplications.values()].flat(),
     ]),
-    new Map((input.dashBuffs ?? []).map(item => [item.buffId, item.blackboard] as const)),
+    dashBlackboards,
     input.externalBuffBlackboardReads,
     input.predefinedTagQueries,
+    projectileApplications,
   );
   const blocked = buffClosure.diagnostics.filter(item => item.status === 'blocked');
   if (blocked.length) throw new Error(`operator Buff closure blocked: ${JSON.stringify(blocked)}`);
@@ -1450,16 +1388,4 @@ function isPlainBuffSkillSlotTarget(target: TargetReferenceSource): boolean {
     target.validatorTypes.length === 0 &&
     target.postProcessorTypes.length === 0
   );
-}
-
-function requireExactIdentities(
-  expected: readonly (string | number)[],
-  actual: readonly (string | number)[],
-  label: string,
-) {
-  if (
-    new Set(actual).size !== actual.length ||
-    JSON.stringify([...expected].sort()) !== JSON.stringify([...actual].sort())
-  )
-    throw new Error(`${label}: complete unique bindings are required`);
 }

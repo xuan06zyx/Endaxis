@@ -1,5 +1,5 @@
 import type { GameplayTagQueryDefinition } from './gameplayTags.ts';
-import type { ProjectileLaunchSchedule } from './projectileSchedule.ts';
+import type { ProjectileLaunchSchedule, ProjectileCallbackEvent } from './projectileSchedule.ts';
 import type { CombatFaction } from './primitives.ts';
 import type { ActionEntitySelection, ActionTargetQuery, BuffLookupQuery } from './conditions.ts';
 import type { NativeSkillType } from './skills.ts';
@@ -118,10 +118,12 @@ export interface DealDamageParameters {
   tags: readonly DamageTag[];
   /** DamageUnit.damageTags 携带的原生 GameplayTag；与 damageDecorateMask 分类位分开。 */
   gameplayTags?: readonly GameplayTag[];
-  /** 同一次命中在生命伤害之后结算的失衡伤害；原生同样允许从动作黑板读取。 */
+  /** 同一次命中的失衡伤害，支持从动作黑板读取。 */
   stagger?: LevelValues | ActionValueOperand;
   /** DefiniteValueCalculation.applyScale 启用时在失衡基础值之后乘用的倍率。 */
   staggerMultiplier?: LevelValues | ActionValueOperand;
+  /** 原生 Poise 单元排在 Hp 之前时先结算失衡。缺省先结算生命伤害。 */
+  staggerBeforeDamage?: boolean;
   /** 原生 Poise 单元 onlyEnableForMainChar；生命伤害仍正常结算。 */
   staggerOnlyWhenCasterControlled?: boolean;
   /** 原生 DamageUnit.damageProcessors 中只对当前伤害包生效的属性修正。 */
@@ -870,6 +872,8 @@ export interface CombatStepParameters {
   finishBuffsByTag: {
     /** 按原生查询顺序逐个结束 Buff 的接收者；不另建遍历动作。 */
     targets: ActionTargetQuery;
+    /** 仅结束由该查询首个实体施加的 Buff。省略时不限施加者。 */
+    buffSource?: ActionTargetQuery;
     /** Early/Absorbed 读取此查询的第一个对象；Other 不求值。 */
     finishSource: ActionTargetQuery;
     /** 标签集合匹配方式。 */
@@ -885,6 +889,8 @@ export interface CombatStepParameters {
   finishBuffsById: {
     /** 按原生查询顺序逐个结束 Buff 的接收者；不另建遍历动作。 */
     targets: ActionTargetQuery;
+    /** 仅结束由该查询首个实体施加的 Buff。省略时不限施加者。 */
+    buffSource?: ActionTargetQuery;
     /** Early/Absorbed 读取此查询的第一个对象；Other 不求值。 */
     finishSource: ActionTargetQuery;
     /** 每个接收者按列表顺序处理，不排序或去重。 */
@@ -1392,7 +1398,7 @@ export interface CombatStepParameters {
     projectileId: string;
     /** 发射时解析的碰撞白名单；空间点不具备可命中的实体身份。 */
     onlyHitTargets?: ActionTargetQuery;
-    /** 每个目标各发射一枚；count 用于已折算为数量的零空间目标。省略时发射一枚。 */
+    /** 每个逻辑目标各发射一枚。省略时发射一枚。 */
     targets?: { kind: 'context'; contextKey: string };
     /** 发射点集合；先遍历发射点，再逐目标发射。省略时使用单个已证明的发射点。 */
     emitters?: { kind: 'context'; contextKey: string };
@@ -1406,8 +1412,9 @@ export interface CombatStepParameters {
     syncTimeScale?: boolean;
     /** 结束后的回收等待，取所有启用回调的最大技能时长。 */
     recycleDelaySeconds?: number;
-    /** 到达时绑定的角色目标；省略时使用资源的碰撞阵营。 */
+    /** 发射时载入的投射物实体黑板初值。 */
     entityInitialValues?: Readonly<Record<string, number>>;
+    /** 显式目标或碰撞筛选；未指定角色时按该次命中事件选取目标。 */
     hit?: {
       target?: 'controlledOperator' | 'allOperators' | 'currentTarget';
       hitTagFilter?: { tagQueryType: GameplayTagQueryType; tags: readonly GameplayTag[] };
@@ -1732,7 +1739,7 @@ type CombatStepNode<K extends CombatStepKind> = {
                         ? {
                             /** 每项都是完整的原生回调技能，不并入发射技能的时间轴。 */
                             callbacks: readonly {
-                              event: 'launch' | 'hit' | 'block' | 'reach' | 'finish';
+                              event: ProjectileCallbackEvent;
                               /** 内嵌首次定义；递归调用按 ID 引用外层回调技能，运行实例仍各自独立。 */
                               skill:
                                 AbilityEntityChildSkillDefinition | { readonly $skill: string };
@@ -1817,29 +1824,29 @@ export type CombatEventTrigger =
       /** 允许直接订阅的能力事件。 */
       event: (typeof DIRECT_COMBAT_EVENT_TRIGGER_EVENTS)[number];
     }
-  /** 任意干员命中敌人。 */
+  /** 监听该事件的干员受到命中。 */
   | {
       /** 触发器种类判别值。 */
       kind: 'operatorHit';
     }
-  /** 干员成功治疗；可限制监听治疗来源或受治疗者。 */
+  /** 干员施加或接受治疗。 */
   | {
       /** 触发器种类判别值。 */
       kind: 'operatorHealed';
-      /** 只监听治疗来源或受治疗者；省略时两者都可触发。 */
+      /** source 监听施加治疗，target 监听接受治疗。省略时按 target 处理。 */
       role?: 'source' | 'target';
     }
-  /** 任意 Buff 成功加入目标。 */
+  /** 监听该事件的干员获得 Buff。 */
   | {
       /** 触发器种类判别值。 */
       kind: 'buffApplied';
     }
-  /** 任意来源成功输出 Buff。 */
+  /** 监听该事件的干员成功施加 Buff。 */
   | {
       /** 触发器种类判别值。 */
       kind: 'buffOutput';
     }
-  /** Buff 被消费；可按 Buff ID 筛选。 */
+  /** 干员消耗 Buff 时触发，可按 Buff ID 筛选。 */
   | {
       /** 触发器种类判别值。 */
       kind: 'buffConsumed';

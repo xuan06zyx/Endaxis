@@ -4,16 +4,14 @@ import type { ActionGraphDefinition } from '../../../packages/game-data-contract
 import { validateActionGraphOwner } from '../../core/action-graph/actionGraphValidation';
 import type { GameDataRepository } from '../../core/game-data/gameDataRepository';
 
-import { validateSkillDefinition } from '../../core/game-data/validateSkillDefinition';
+import { assertSkillFields } from './actionGraphEditing';
 import { resolveEffectiveSkillDefinition } from '../../core/compiler/resolveSkillDefinition';
 import type { ScenarioDocument } from '../../core/project/schema';
 import type { ScenarioCommand } from './scenarioEditorSession';
 import type { SkillGraphPresentation } from '../../core/project/graphPresentation';
 import { copyCustomGraphDocument, freezeGraphDocument } from './immutableGraphDocument';
+import { sameDocumentValue } from '../../core/sameDocumentValue';
 import { updateResourceGraph, type ActionGraphAddress } from './actionGraphResourceEditing';
-
-/** 宏名称只在该技能自己的资源内解析，不能跨宿主编辑同名技能。 */
-export type SkillGraphAddress = ActionGraphAddress;
 
 function requireSkillActionGraph(skill: SkillDefinition): void {
   if (
@@ -25,23 +23,6 @@ function requireSkillActionGraph(skill: SkillDefinition): void {
   ) {
     throw new Error(`skill '${skill.key}' has no action graph`);
   }
-}
-
-/** 批量改动同一张图后一次校验，允许接线和删除节点在同一事务完成。 */
-export function updateSkillGraph(
-  skill: SkillDefinition,
-  address: SkillGraphAddress,
-  update: (graph: ActionGraphDefinition) => ActionGraphDefinition,
-): SkillDefinition {
-  requireSkillActionGraph(skill);
-  const changed = updateResourceGraph(skill, address, previous =>
-    update(freezeGraphDocument(previous)),
-  );
-  if (changed === skill) return skill;
-  const issues = validateSkillDefinition(changed, `skill.${skill.key}`);
-  if (issues.length)
-    throw new Error(issues.map(issue => `${issue.path}: ${issue.message}`).join('\n'));
-  return changed;
 }
 
 function findSkillCast(
@@ -66,26 +47,9 @@ function findSkillCast(
   return { track, cast, source, definition };
 }
 
-/** JSON 定义按字段比较；编辑器的响应式代理或深拷贝不应被误判为并发改动。 */
-function sameDefinition(left: unknown, right: unknown): boolean {
-  if (left === right) return true;
-  if (left === null || right === null || typeof left !== 'object' || typeof right !== 'object')
-    return false;
-  if (Array.isArray(left) !== Array.isArray(right)) return false;
-  const leftRecord = left as Record<string, unknown>;
-  const rightRecord = right as Record<string, unknown>;
-  const keys = Object.keys(leftRecord);
-  return (
-    keys.length === Object.keys(rightRecord).length &&
-    keys.every(
-      key => Object.hasOwn(rightRecord, key) && sameDefinition(leftRecord[key], rightRecord[key]),
-    )
-  );
-}
-
 /**
  * 一次保存完整技能覆盖。expectedDefinition 是打开编辑器时的定义，可防止覆盖之后的修改；
- * 提交前再次按目标技能身份和正式契约校验，撤销与继承约束由场景会话统一负责。
+ * 提交前再次按目标技能身份和正式契约校验，撤销由场景会话统一负责。
  */
 export function replaceSkillCastDefinition(
   repository: Pick<GameDataRepository, 'getOperator'>,
@@ -97,18 +61,19 @@ export function replaceSkillCastDefinition(
 ): ScenarioCommand {
   return scenario => {
     const current = findSkillCast(repository, scenario, castId);
-    if (expectedDefinition !== undefined && !sameDefinition(current.definition, expectedDefinition))
+    if (
+      expectedDefinition !== undefined &&
+      !sameDocumentValue(current.definition, expectedDefinition)
+    )
       throw new Error(`skill cast '${castId}' changed after the editor was opened`);
     if (definition.key !== current.source.skillKey)
       throw new Error(
         `custom definition key '${definition.key}' does not match source skill key '${current.source.skillKey}'`,
       );
     requireSkillActionGraph(definition);
-    const issues = validateSkillDefinition(definition, `skill.${definition.key}`);
-    if (issues.length)
-      throw new Error(issues.map(issue => `${issue.path}: ${issue.message}`).join('\n'));
+    assertSkillFields(definition);
     validateActionGraphOwner(definition, `skill.${definition.key}`);
-    const definitionChanged = !sameDefinition(current.definition, definition);
+    const definitionChanged = !sameDocumentValue(current.definition, definition);
     if (definitionChanged && !createCustom && current.cast.customDefinition === undefined)
       throw new Error('库图只读，请先选择自定义。');
     // 库图只按当前算法临时布局；只有已有或本次产生的自定义图保存坐标。
@@ -116,7 +81,7 @@ export function replaceSkillCastDefinition(
     const presentationChanged =
       canSavePresentation &&
       presentation !== undefined &&
-      !sameDefinition(current.cast.presentation?.graph, presentation);
+      !sameDocumentValue(current.cast.presentation?.graph, presentation);
     if (!definitionChanged && !presentationChanged && !createCustom) return scenario;
     const tracks = [...scenario.tracks];
     tracks[scenario.tracks.indexOf(current.track)] = {
@@ -144,19 +109,20 @@ export function replaceSkillCastDefinition(
   };
 }
 
-/** 修改一个已放置技能的局部覆盖；提交、撤销和继承边界由 ScenarioEditingSession 管理。 */
+/** 修改一个已放置技能的局部覆盖；提交和撤销由 ScenarioEditingSession 管理。 */
 export function editSkillCastGraph(
   repository: Pick<GameDataRepository, 'getOperator'>,
   castId: string,
-  address: SkillGraphAddress,
+  address: ActionGraphAddress,
   update: (graph: ActionGraphDefinition) => ActionGraphDefinition,
 ): ScenarioCommand {
   return scenario => {
-    if (findSkillCast(repository, scenario, castId).cast.customDefinition === undefined)
-      throw new Error('库图只读，请先选择自定义。');
-    const { definition } = findSkillCast(repository, scenario, castId);
+    const { cast, definition } = findSkillCast(repository, scenario, castId);
+    if (cast.customDefinition === undefined) throw new Error('库图只读，请先选择自定义。');
     requireSkillActionGraph(definition);
-    const changed = updateSkillGraph(definition, address, update);
+    const changed = updateResourceGraph(definition, address, previous =>
+      update(freezeGraphDocument(previous)),
+    );
     if (changed === definition) return scenario;
     return replaceSkillCastDefinition(repository, castId, changed, definition)(scenario);
   };

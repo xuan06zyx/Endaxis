@@ -7,14 +7,9 @@ import { ActionBlackboard } from '../actions/actionBlackboard';
 describe('Buff instance recycling', () => {
   it('宿主释放逐个回收，即便Buff不可结束，也不发布普通结束通知', () => {
     let finished = 0;
-    const owner = new CombatBuffContainer<string>(
-      'owner',
-      new CombatAttributeSet<string>(),
-      undefined,
-      null,
-      undefined,
-      () => finished++,
-    );
+    const owner = new CombatBuffContainer<string>('owner', new CombatAttributeSet<string>(), {
+      onBuffFinished: () => finished++,
+    });
     const first = owner.add({ id: 'first', stackingType: 'unique' }, 'owner')!;
     const second = owner.add({ id: 'second', stackingType: 'unique' }, 'owner')!;
     first.setFinishable(false);
@@ -82,16 +77,10 @@ describe('Buff instance recycling', () => {
     const restored = new CombatBuffContainer<never>(
       'owner',
       new CombatAttributeSet(saved.attributes),
-      undefined,
-      null,
-      ActionBlackboard.bindRuntimeState(saved.entityBlackboard),
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      saved,
+      {
+        entityBlackboard: ActionBlackboard.bindRuntimeState(saved.entityBlackboard),
+        restoredState: saved,
+      },
     );
     restored.bindRestoredInstances(state =>
       state.identity.definitionId === definition.id ? definition : undefined,
@@ -109,14 +98,9 @@ describe('Buff instance recycling', () => {
 
   it('结束和tick不回收；独立回收幂等且不重复结束', () => {
     let finishes = 0;
-    const owner = new CombatBuffContainer<never>(
-      'owner',
-      new CombatAttributeSet<never>(),
-      undefined,
-      null,
-      undefined,
-      () => finishes++,
-    );
+    const owner = new CombatBuffContainer<never>('owner', new CombatAttributeSet<never>(), {
+      onBuffFinished: () => finishes++,
+    });
     const definition = { id: 'buff', stackingType: 'unique' as const };
     const buff = owner.add(definition, 'owner')!;
     let calls = 0;
@@ -140,6 +124,42 @@ describe('Buff instance recycling', () => {
     expect(finishes).toBe(1);
     expect(buff.finishReason).toBe('early');
     expect(owner.add(definition, 'owner')).not.toBe(buff);
+  });
+
+  it('已经回收一轮后，直接释放或在启动时结束的新成员仍会进入下一轮', () => {
+    const owner = new CombatBuffContainer<never>('owner', new CombatAttributeSet<never>());
+    const first = owner.add({ id: 'first', stackingType: 'unlimited' }, 'owner')!;
+    first.finish();
+    owner.recycleFinishedBuffs();
+    const next = owner.add({ id: 'next', stackingType: 'unlimited' }, 'owner')!;
+    owner.recycleFinishedBuffs();
+    expect(next.release()).toBe(true);
+    owner.recycleFinishedBuffs();
+    expect(next.isRecycled).toBe(true);
+    const instant = owner.add(
+      { id: 'instant', stackingType: 'unlimited', actions: { start: buff => buff.finish() } },
+      'owner',
+    )!;
+    owner.recycleFinishedBuffs();
+    expect(instant.isRecycled).toBe(true);
+    expect(owner.buffs).toHaveLength(0);
+  });
+
+  it('回收回调抛错不丢失同轮尚未处理的结束实例', () => {
+    const owner = new CombatBuffContainer<never>('owner', new CombatAttributeSet<never>());
+    const pending = owner.add({ id: 'pending', stackingType: 'unique' }, 'owner')!;
+    const faulty = owner.add({ id: 'faulty', stackingType: 'unique' }, 'owner')!;
+    faulty.onRecycled(() => {
+      throw new Error('failed callback');
+    });
+    pending.finish();
+    faulty.finish();
+    expect(() => owner.recycleFinishedBuffs()).toThrow('failed callback');
+    expect(faulty.isRecycled).toBe(true);
+    expect(pending.isRecycled).toBe(false);
+    owner.recycleFinishedBuffs();
+    expect(pending.isRecycled).toBe(true);
+    expect(owner.buffs).toHaveLength(0);
   });
 
   it.each([true, false])('回调改变未访问实例的本轮资格 earlier=%s', earlier => {

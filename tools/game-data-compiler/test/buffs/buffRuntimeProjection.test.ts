@@ -1,3 +1,4 @@
+import { testCombatOperations } from '../../../../src/test/combatOperations';
 import { targetFixture } from '../sourceFixtures.ts';
 import { parseTargetReferenceSource } from '../../src/source/target.ts';
 import { compileGraphSequence } from '../support/graphSequence.ts';
@@ -150,32 +151,29 @@ describe('公共 Buff 运行时投影', () => {
     ]);
   });
   it('标签监听保留回调入口与匹配方向，预定义查询缺失时拒绝编译', () => {
-    const source = parseKnownNativeActionSequenceSource(
-      {
-        actionData: [
-          {
-            $type: 'Beyond.Gameplay.Core.TagQueryListenerAction+Data, Gameplay.Beyond',
-            isEnable: true,
-            priorityLevel: 0,
-            priorityOffset: 0,
-            serverActionIndex: 0,
-            listenerType: 'PredefinedQuery',
-            predefinedQuery: 'IsUnMarkable',
-            customQuery: { queryType: 'HasAny', tags: [] },
-            executeOnMatch: false,
-            executeAction: {
-              actionData: [],
-              onlyExecuteWhenSourceIsMainChar: false,
-              onlyExecuteWhenSourceIsGuard: false,
-            },
+    const listener = {
+      actionData: [
+        {
+          $type: 'Beyond.Gameplay.Core.TagQueryListenerAction+Data, Gameplay.Beyond',
+          isEnable: true,
+          priorityLevel: 0,
+          priorityOffset: 0,
+          serverActionIndex: 0,
+          listenerType: 'PredefinedQuery',
+          predefinedQuery: 'IsUnMarkable',
+          customQuery: { queryType: 'HasAny', tags: [] },
+          executeOnMatch: false,
+          executeAction: {
+            actionData: [],
+            onlyExecuteWhenSourceIsMainChar: false,
+            onlyExecuteWhenSourceIsGuard: false,
           },
-        ],
-        onlyExecuteWhenSourceIsMainChar: false,
-        onlyExecuteWhenSourceIsGuard: false,
-      },
-      'listener',
-      {},
-    );
+        },
+      ],
+      onlyExecuteWhenSourceIsMainChar: false,
+      onlyExecuteWhenSourceIsGuard: false,
+    };
+    const source = parseKnownNativeActionSequenceSource(listener, 'listener', {});
     const context = {
       actionOwnerTarget: 'buffOwner',
       actionSourceTarget: 'buffSource',
@@ -198,6 +196,52 @@ describe('公共 Buff 运行时投影', () => {
           sequence: { $sequence: null },
         },
       },
+    ]);
+    const custom = parseKnownNativeActionSequenceSource(
+      {
+        ...listener,
+        actionData: [
+          {
+            ...listener.actionData[0]!,
+            listenerType: 'CustomQuery',
+            predefinedQuery: 'None',
+            executeOnMatch: true,
+            customQuery: {
+              queryType: 'HasAny',
+              tags: [{ tagId: 1105446346 }, { tagId: 507365453 }],
+            },
+            executeAction: {
+              ...listener.actionData[0]!.executeAction,
+              actionData: [
+                {
+                  $type: 'Beyond.Gameplay.Core.SaveDamageContext+Data, Gameplay.Beyond',
+                  isEnable: true,
+                  priorityLevel: 0,
+                  priorityOffset: 0,
+                  serverActionIndex: 1,
+                  valueType: 1,
+                  saveTo: 'last_damage',
+                },
+              ],
+            },
+          },
+        ],
+      },
+      'custom-listener',
+      {},
+    );
+    const { steps, graph } = projectSequence(custom, {
+      ...context,
+      gameplayTagRegistry: fixtureGameplayTagRegistry,
+    });
+    const step = steps[0];
+    if (step?.kind !== 'listenForTagQuery') throw new Error('missing tag listener');
+    expect(step.parameters.tags).toEqual([
+      'GlobalState/Performance/Cutscene',
+      'GlobalState/Performance/Cutscene/Transition',
+    ]);
+    expect(readActionGraphChain(graph, step.parameters.sequence)).toMatchObject([
+      { kind: 'storeEventDamageValue', parameters: { outputKey: 'last_damage' } },
     ]);
   });
   it('玉中身易伤通过展示配置进入敌人状态栏，图标由武器来源解析', () => {
@@ -396,7 +440,7 @@ describe('公共 Buff 运行时投影', () => {
       undefined,
       { fixedBuffOwnerTarget: 'caster' },
     );
-    expect(lifecycleSteps(definition, 'enable')).toEqual([
+    expect(lifecycleSteps(definition, 'duringEnable')).toEqual([
       {
         kind: 'overrideBasicAttackMapping',
         parameters: {
@@ -1927,18 +1971,8 @@ describe('公共 Buff 运行时投影', () => {
     expect(project().steps[0]).toMatchObject({
       parameters: { buffs: [{ stringBlackboardAssignments: { rate: 'label' } }] },
     });
-    // 只省略纯表现 Buff 条目；光环本身仍保留进入/退出生命周期。
-    const filtered = project(new Set([entry.buffId]));
-    if (family === 'aura') {
-      expect(filtered.steps).toMatchObject([
-        {
-          kind: 'aura',
-          parameters: { buffs: [] },
-          onEnter: { $sequence: null },
-          onExit: { $sequence: null },
-        },
-      ]);
-    } else expect(filtered.steps).toEqual([]);
+    // 无剩余 Buff 且没有进入、退出动作的光环可一并省略。
+    expect(project(new Set([entry.buffId])).steps).toEqual([]);
     assignment.useDirectValue = false;
     expect(project().steps[0]).toMatchObject({
       parameters: {
@@ -2185,7 +2219,7 @@ describe('公共 Buff 运行时投影', () => {
       event === 'OnBuffStart'
         ? 'start'
         : event === 'DuringBuffEnable'
-          ? 'enable'
+          ? 'duringEnable'
           : event === 'OnBuffBeforeTryEnhanced'
             ? 'beforeEnhance'
             : 'afterEnhance';
@@ -2241,7 +2275,7 @@ describe('公共 Buff 运行时投影', () => {
       },
     });
     expect(definition.affixSkillCastIdentity).toBeUndefined();
-    expect(lifecycleSteps(definition, 'enable').map(step => step.kind)).toEqual([
+    expect(lifecycleSteps(definition, 'duringEnable').map(step => step.kind)).toEqual([
       'skillAffix',
       'applyBuff',
     ]);
@@ -2991,7 +3025,7 @@ describe('公共 Buff 运行时投影', () => {
           { blackboard: new ActionBlackboard() },
         );
         expect(
-          runtime.createSequence(compileGraphSequence(result.entry, result.graph)).tryExecute({}),
+          runtime.createSequence(compileGraphSequence(result.entry, result.graph)).tryExecute(),
         ).toBe(true);
       }
     },
@@ -3586,7 +3620,7 @@ describe('公共 Buff 运行时投影', () => {
                         action: {
                           kind: 'originSkillType' as const,
                           sourceType: 'CheckOriginSkillType',
-                          skillTypes: ['Attack', 'NormalSkill'],
+                          skillTypes: ['Attack', 'NormalSkill'] as const,
                           attackTypeMask: 'All',
                         },
                       },
@@ -3655,7 +3689,7 @@ describe('公共 Buff 运行时投影', () => {
                         action: {
                           kind: 'originSkillType' as const,
                           sourceType: 'CheckOriginSkillType',
-                          skillTypes: ['Attack'],
+                          skillTypes: ['Attack'] as const,
                           attackTypeMask,
                         },
                       },
@@ -3915,8 +3949,18 @@ describe('公共 Buff 运行时投影', () => {
       ]);
       const members = ['caster', 'ally'];
       const recipients: unknown[] = [];
-      const executor = new TargetContextOperationExecutor(
-        'definition-owner',
+      const executor = testCombatOperations(
+        {
+          targets: new TargetContextOperationExecutor('definition-owner', {
+            characterTeam: {
+              listOperatorIds: () => members,
+              isOperatorControlled: () => false,
+              resolveVitals: () => {
+                throw new Error('party query must not read health');
+              },
+            },
+          }),
+        },
         {
           evaluate: () => true,
           execute: (step, context) => {
@@ -3927,13 +3971,6 @@ describe('公共 Buff 运行时投影', () => {
               ...resolveDirectActionTargets(step.parameters.targets, context!, 'definition-owner')!,
             );
             return true;
-          },
-        },
-        {
-          listOperatorIds: () => members,
-          isOperatorControlled: () => false,
-          resolveVitals: () => {
-            throw new Error('party query must not read health');
           },
         },
       );
@@ -3949,7 +3986,7 @@ describe('公共 Buff 运行时投影', () => {
             definition.actionGraph!,
           ),
         )
-        .executeInstant({});
+        .executeInstant();
       expect(recipients).toEqual(
         (expectedTarget === 'party' ? ['ally', 'caster'] : ['ally']).map(operatorId => ({
           kind: 'operator',

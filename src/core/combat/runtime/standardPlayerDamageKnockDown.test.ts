@@ -1,10 +1,10 @@
+import { createTestResources } from '../resources/fixtures/resources';
 import { describe, expect, it, vi } from 'vitest';
 import type {
   ActionGraphDefinition,
   ActionGraphNode,
   ActionGraphStep,
 } from '../../../../packages/game-data-contract/src/actionGraph';
-import { gameplayTagRegistry } from '../../../data/combat/gameplayTagCatalog';
 import { GAMEPLAY_TAG_PREDEFINE } from '../../../data/combat/gameplayTagPredefine.generated';
 import type { CompiledSkillProgram, ResolvedActionSequence } from '../../compiler/combatProgram';
 import { createActionGraphCompilation } from '../../compiler/compileActionGraph';
@@ -14,11 +14,11 @@ import {
 } from '../attributes/combatAttributes';
 import type { BuffDefinitionOperationTarget } from '../buffs/buffDefinitionOperationTarget';
 import { knockDownAbilityEvent } from '../events/combatAbilityEvent';
-import { createEnemyCombatVitals } from '../resources/combatVitalsFactory';
 import { ATTRIBUTE_MODIFIER_SOURCES } from '../state/foundationState';
 import type { OrdinaryKnockDownRuntime } from '../status/ordinaryKnockDownRuntime';
 import { GameplayTagPredefine } from '../tags/gameplayTagPredefine';
-import { CombatRuntimeAssembly, type CombatEnemyProgram } from './combatRuntimeAssembly';
+import { CombatRuntimeAssembly } from './combatRuntimeAssembly';
+import type { CombatEnemyProgram } from './combatRuntimeProgram';
 import { StandardPlayerDamageEnvironment } from './standardPlayerDamageEnvironment';
 
 const DOWN_TAG = 'Status/Immobilized/KnockDown';
@@ -78,15 +78,13 @@ const enemy: CombatEnemyProgram = {
 function setup(requests = 2, listenerEvent: 'afterOutputKnockDown' = 'afterOutputKnockDown') {
   const elapsed = vi.fn((control: OrdinaryKnockDownRuntime) => control.exit());
   const environment = new StandardPlayerDamageEnvironment({
-    primaryEnemyId: 'enemy',
+    enemyPrograms: new Map([['enemy', enemy]]),
     criticalSamples: { nextCriticalSample: () => 1 },
     resolveNonRandomRuntimeSnapshot: () => ({
       runtimeExtensionMultiplier: 1,
       appliesIgniteDamageMultiplier: false,
       appliesPhysicalInflictionDamageMultiplier: false,
     }),
-    enemyVitals: createEnemyCombatVitals(enemy),
-    tagRegistry: gameplayTagRegistry,
     // 此测试闭包没有起身读者，显式选择到期退出；不作为任意生成闭包的默认策略。
     knockDown: {
       predefine: new GameplayTagPredefine(GAMEPLAY_TAG_PREDEFINE),
@@ -148,27 +146,12 @@ function setup(requests = 2, listenerEvent: 'afterOutputKnockDown' = 'afterOutpu
       },
     ],
   };
-  let control!: OrdinaryKnockDownRuntime;
   const assembly = new CombatRuntimeAssembly({
     comboSkillPendingInterval: 5,
     ...environment.runtimeOptions,
-    enemy,
-    bindBattleRuntime: context => {
-      const bound = environment.runtimeOptions.bindBattleRuntime!(context)!;
-      control = bound.enemyControlRuntime as OrdinaryKnockDownRuntime;
-      return bound;
-    },
+    enemyPrograms: environment.options.enemyPrograms,
     timeDilation: { config: {} },
-    resources: {
-      sp: 0,
-      maxSp: 300,
-      returnedSp: 0,
-      sharedSpGain: { baseGainEfficiency: 1 },
-      spRecovery: { valuePerSecond: 0, pauseDuration: 0, pauseRemaining: 0 },
-      ultimateEnergySystemUnlocked: false,
-      normalSkillUltimateEnergy: { selfGainPerSp: 0, otherGainPerSp: 0 },
-      squad: [],
-    },
+    resources: createTestResources({ ultimateEnergySystemUnlocked: false }),
     operators: [
       {
         operatorId: 'operator',
@@ -209,7 +192,7 @@ function setup(requests = 2, listenerEvent: 'afterOutputKnockDown' = 'afterOutpu
   return {
     assembly,
     environment,
-    control,
+    control: environment.enemyInstance('enemy')!.knockDown!,
     operatorBuffs,
     elapsed,
     start: () => expect(assembly.tryStartSkill('operator', 'down')).toBe(true),
@@ -237,7 +220,7 @@ describe('标准战斗环境的普通倒地显式装配', () => {
       expect(raw).toHaveLength(1);
       expect(filtered).toHaveLength(1);
       expect(filtered[0]).toBe(raw[0]);
-      expect(s.operatorBuffs.getCountByIds(['talent-result'])).toBe(1);
+      expect(s.operatorBuffs.container.getCountById('talent-result')).toBe(1);
     },
   );
 
@@ -247,11 +230,13 @@ describe('标准战斗环境的普通倒地显式装配', () => {
     s.environment.eventsFor('operator').registerAction('afterOutputKnockDown', 1, after);
     s.start();
     expect(
-      s.environment.runtimeOptions.enemyBuffRuntime.getCountByIds(['buff_physical_no_guard']),
+      s.environment
+        .enemyInstance('enemy')!
+        .buffRuntime.container.getCountById('buff_physical_no_guard'),
     ).toBe(1);
     expect(s.control.active).toBe(false);
     expect(after).not.toHaveBeenCalled();
-    expect(s.operatorBuffs.getCountByIds(['talent-result'])).toBe(0);
+    expect(s.operatorBuffs.container.getCountById('talent-result')).toBe(0);
   });
 
   it('第二次倒地复用同一标签容器，并在专属事件时同步执行天赋而非通用 After 之后', () => {
@@ -270,7 +255,7 @@ describe('标准战斗环境的普通倒地显式装配', () => {
           fromAirborne: false,
         });
         if (event === 'afterOutputKnockDown')
-          expect(s.operatorBuffs.getCountByIds(['talent-result'])).toBe(1);
+          expect(s.operatorBuffs.container.getCountById('talent-result')).toBe(1);
       });
     }
     s.start();
@@ -280,18 +265,24 @@ describe('标准战斗环境的普通倒地显式装配', () => {
       'afterOutputPhysicalInfliction',
     ]);
     expect(
-      s.environment.runtimeOptions.enemyBuffRuntime.matchesEntityTags([DOWN_TAG], 'hasAll'),
+      s.environment
+        .enemyInstance('enemy')!
+        .buffRuntime.container.matchesEntityTags([DOWN_TAG], 'hasAll'),
     ).toBe(true);
     expect(s.control.remaining).toBe(1.5);
     s.assembly.advanceFrames(46);
     expect(s.elapsed).toHaveBeenCalledOnce();
     expect(s.control.active).toBe(false);
     expect(
-      s.environment.runtimeOptions.enemyBuffRuntime.matchesEntityTags([DOWN_TAG], 'hasAll'),
+      s.environment
+        .enemyInstance('enemy')!
+        .buffRuntime.container.matchesEntityTags([DOWN_TAG], 'hasAll'),
     ).toBe(false);
     // 控制时长不得覆盖状态 Buff 的独立寿命。
     expect(
-      s.environment.runtimeOptions.enemyBuffRuntime.getCountByIds(['buff_physical_knockdown']),
+      s.environment
+        .enemyInstance('enemy')!
+        .buffRuntime.container.getCountById('buff_physical_knockdown'),
     ).toBe(1);
   });
 
@@ -328,10 +319,14 @@ describe('标准战斗环境的普通倒地显式装配', () => {
     s.assembly.advanceFrames(300);
     expect(s.control.remaining).toBe(1.5);
     expect(
-      s.environment.runtimeOptions.enemyBuffRuntime.getCountByIds(['buff_physical_knockdown']),
+      s.environment
+        .enemyInstance('enemy')!
+        .buffRuntime.container.getCountById('buff_physical_knockdown'),
     ).toBe(1);
     expect(
-      s.environment.runtimeOptions.enemyBuffRuntime.matchesEntityTags([DOWN_TAG], 'hasAll'),
+      s.environment
+        .enemyInstance('enemy')!
+        .buffRuntime.container.matchesEntityTags([DOWN_TAG], 'hasAll'),
     ).toBe(true);
   });
 
@@ -358,9 +353,11 @@ describe('标准战斗环境的普通倒地显式装配', () => {
     const second = setup();
     first.start();
     expect(second.control.active).toBe(false);
-    expect(second.operatorBuffs.getCountByIds(['talent-result'])).toBe(0);
+    expect(second.operatorBuffs.container.getCountById('talent-result')).toBe(0);
     expect(
-      second.environment.runtimeOptions.enemyBuffRuntime.matchesEntityTags([DOWN_TAG], 'hasAll'),
+      second.environment
+        .enemyInstance('enemy')!
+        .buffRuntime.container.matchesEntityTags([DOWN_TAG], 'hasAll'),
     ).toBe(false);
     second.assembly.advanceFrames(90);
     expect(first.control.remaining).toBe(1.5);

@@ -9,10 +9,8 @@ import type { CombatStepParameters } from '../../../../packages/game-data-contra
 import type { RuntimeTargetGroup, RuntimeTargetRef } from '../../game-data/logicalAbilityEntity';
 import type { NativeSkillType, PlayerSkillInput } from '../../game-data/operatorDefinition';
 import {
-  createCombatOperationHostState,
   type ActionSequenceHostState,
   type ActionSequenceState,
-  type CombatOperationHostState,
   type TimelineRuntimeState,
 } from './actionState';
 import type { PeriodicTimerState } from './environmentState';
@@ -20,9 +18,6 @@ import type {
   AbilityEventSubscriptionReference,
   ActionBlackboardState,
   ActionValueCalculation,
-  AppliedDamageModifier,
-  ArtsIntensityFactor,
-  AttackReceiptSnapshot,
   BuffReference,
   CombatObjectRef,
   CombatSkillCastInfo,
@@ -30,19 +25,6 @@ import type {
   SkillCastEventData,
   SkillCastStartPreparation,
 } from './foundationState';
-
-export interface DamageCalculationSnapshot {
-  readonly attackModifiers?: readonly AppliedDamageModifier[];
-  readonly attackDetail?: AttackReceiptSnapshot;
-  readonly attack: number;
-  readonly attackScale: number;
-  readonly attackScaleSourceKey?: string;
-  readonly attackScaleCalculation?: ActionValueCalculation;
-  readonly skillSettingFactor?: ArtsIntensityFactor;
-  readonly baseValue: number;
-}
-
-export type DamageCalculationSnapshotState = Map<number, DamageCalculationSnapshot>;
 
 /** 当前释放已经建立的命名目标组。 */
 export interface RuntimeTargetContextState {
@@ -140,7 +122,6 @@ export interface BeforeSkillCastPreparation {
 export interface AbilitySkillSlotState {
   readonly baseSkillKey: string;
   readonly input: PlayerSkillInput;
-  readonly defaultForInput: boolean;
   readonly stableInputSkillKeys: ReadonlySet<string>;
   readonly allowedSkillKeys: ReadonlySet<string>;
   currentSkillKey: string;
@@ -216,7 +197,6 @@ export interface AbilitySystemState {
   readonly activePlayerActionModeByLayer: Map<string, string>;
   /** 原生 enabledModes 保留空层；重建映射时仍按层首次登记顺序遍历。 */
   readonly playerActionModeLayerOrder: string[];
-  readonly registeredOperableBoundaryCastIds: Set<string>;
   readonly buffBasicAttackMappings: Map<number, RegisteredBasicAttackMapping>;
   nextBasicAttackMappingId: number;
   modeMappingRevision: number;
@@ -247,7 +227,6 @@ export function createAbilitySystemState(): AbilitySystemState {
     skillSlotGroups: new Map(),
     activePlayerActionModeByLayer: new Map(),
     playerActionModeLayerOrder: [],
-    registeredOperableBoundaryCastIds: new Set(),
     buffBasicAttackMappings: new Map(),
     nextBasicAttackMappingId: 0,
     modeMappingRevision: 0,
@@ -285,6 +264,24 @@ export interface SkillCooldownProgram {
 
 export type RuntimeSkillState = 'ready' | 'casting' | 'ended';
 
+/** 一次施放独占的输入。只有实际启动或转入 Buff 旁路才消费整份准备值。 */
+export interface SkillCastPreparation {
+  readonly skillCastId?: number;
+  readonly inheritedSkillCastInfo?: CombatSkillCastInfo;
+  readonly producedBy?: CombatObjectRef;
+  readonly skipApplyCost?: boolean;
+  readonly forceTimelinePayment?: boolean;
+  readonly inputTargets?: readonly RuntimeTargetRef[];
+  readonly initialBlackboard?: Readonly<Record<string, number>>;
+  readonly afterCastStart?: SkillCastStartPreparation;
+}
+
+/** SaveTarget 在准备时收敛为一个目标数组。只有显式允许多目标时保留全部目标。 */
+export interface SkillCastInput extends SkillCastPreparation {
+  readonly inputTarget?: RuntimeTargetRef | null;
+  readonly allowMultiInputTarget?: boolean;
+}
+
 /** 一次技能宿主的施放进度、输入准备和扣费事实。 */
 export interface SkillExecutionState {
   nextInputRegistrationId: number;
@@ -292,7 +289,7 @@ export interface SkillExecutionState {
   readonly basicAttackMappings: Map<number, RegisteredBasicAttackMapping>;
   hasOutputDamageBattle: boolean;
   readonly targetContext: RuntimeTargetContextState;
-  preparedCastStart: SkillCastStartPreparation | undefined;
+  prepared: SkillCastPreparation | undefined;
   readonly attachedBuffs: Map<string, BuffReference>;
   state: RuntimeSkillState;
   passedFrames: number;
@@ -301,16 +298,9 @@ export interface SkillExecutionState {
   attemptedCost: boolean;
   nonReturnedSpCost: number;
   skillCastId: number;
-  preparedSkillCastId: number;
-  preparedSkillCastInfo: CombatSkillCastInfo | undefined;
-  /** 本次延迟施放请求的产生者；开始回执记录后清除。 */
-  preparedProducer: CombatObjectRef | undefined;
   inheritedSkillCastInfo: CombatSkillCastInfo | undefined;
-  preparedSkipApplyCost: boolean;
-  /** 原生 SaveTarget 目标集合；准备输入不改变当前技能，开始施放后清空准备状态。 */
-  preparedInputTargets: readonly RuntimeTargetRef[] | undefined;
+  /** 当前施放的目标集合，在时间轴重置前切换为本次输入。 */
   inputTargets: readonly RuntimeTargetRef[] | undefined;
-  preparedForceTimelinePayment: boolean;
   forceTimelinePayment: boolean;
   preparationCast: boolean;
   reachedOperableBoundaryFrame: number | undefined;
@@ -318,7 +308,6 @@ export interface SkillExecutionState {
   /** 本帧实际执行的 AllowNextSkillAction 所公开的候选；AbilitySystem 在技能 Tick 后解释玩家路由。 */
   operableBoundaryCandidateFrame: number | undefined;
   readonly operableBoundaryCandidateSkillIds: string[];
-  preparedStartBlackboard: Readonly<Record<string, number>>;
 }
 
 export function createSkillExecutionState(): SkillExecutionState {
@@ -328,7 +317,7 @@ export function createSkillExecutionState(): SkillExecutionState {
     basicAttackMappings: new Map(),
     hasOutputDamageBattle: false,
     targetContext: createRuntimeTargetContextState(),
-    preparedCastStart: undefined,
+    prepared: undefined,
     attachedBuffs: new Map(),
     state: 'ready',
     passedFrames: 0,
@@ -337,21 +326,14 @@ export function createSkillExecutionState(): SkillExecutionState {
     attemptedCost: false,
     nonReturnedSpCost: 0,
     skillCastId: 0,
-    preparedSkillCastId: 0,
-    preparedSkillCastInfo: undefined,
-    preparedProducer: undefined,
     inheritedSkillCastInfo: undefined,
-    preparedSkipApplyCost: false,
-    preparedInputTargets: undefined,
     inputTargets: undefined,
-    preparedForceTimelinePayment: false,
     forceTimelinePayment: false,
     preparationCast: false,
     reachedOperableBoundaryFrame: undefined,
     executedExclusiveCallback: false,
     operableBoundaryCandidateFrame: undefined,
     operableBoundaryCandidateSkillIds: [],
-    preparedStartBlackboard: {},
   };
 }
 
@@ -365,12 +347,10 @@ export interface SkillRuntimeState<Execution = ActionSequenceState> {
   readonly execution: SkillExecutionState;
   readonly blackboard: ActionBlackboardState;
   readonly initialBlackboard: Readonly<Record<string, ActionBlackboardValue>>;
-  /** 重置技能黑板时一同恢复的来源记录，不参与数值结算。 */
-  readonly initialBlackboardCalculations?: Readonly<Record<string, ActionValueCalculation>>;
+  /** 只保留调用方带入的数值来源。null 表示有同名覆盖值，但没有计算记录。 */
+  readonly inheritedCalculations?: ReadonlyMap<string, ActionValueCalculation | null>;
   readonly cooldown: SkillCooldownState;
   readonly sequenceHost: ActionSequenceHostState;
-  readonly damageSnapshots: DamageCalculationSnapshotState;
-  readonly operations: CombatOperationHostState;
   timeline: TimelineRuntimeState<Execution> | null;
 }
 
@@ -392,12 +372,12 @@ export interface AbilityEntityChildSkillState {
 /** 一条常驻连携条件的数据。 */
 export interface ComboSkillConditionState {
   readonly blackboard: ActionBlackboardState;
-  readonly operations: CombatOperationHostState;
 }
 
 export interface EquipmentEventHandlerState {
   readonly key: string;
-  readonly sequence: ActionSequenceState;
+  /** 首次收到匹配事件时绑定，后续触发和切面恢复复用同一序列。 */
+  sequence: ActionSequenceState | null;
 }
 
 export interface EquipmentContributionEventState {
@@ -426,7 +406,6 @@ export interface OperatorInitializationState {
   readonly key: string;
   readonly equipmentContributionIndex?: number;
   readonly blackboard: ActionBlackboardState;
-  readonly operations: CombatOperationHostState;
   readonly enableSequence: ActionSequenceState | null;
   readonly initializationSequence: ActionSequenceState;
   initializationExecuted: boolean;
@@ -450,19 +429,16 @@ export function createOperatorUpgradeEventState(): OperatorUpgradeEventState {
 export interface PassiveAbilityEventState {
   readonly host: AbilityEventHostState;
   readonly blackboard: ActionBlackboardState;
-  readonly operations: CombatOperationHostState;
   enableSequence: ActionSequenceState | null;
   readonly responses: ActionSequenceState[];
 }
 
 export function createPassiveAbilityEventState(
   blackboard: ActionBlackboardState,
-  operations: CombatOperationHostState = createCombatOperationHostState(),
 ): PassiveAbilityEventState {
   return {
     host: createAbilityEventHostState(),
     blackboard,
-    operations,
     enableSequence: null,
     responses: [],
   };

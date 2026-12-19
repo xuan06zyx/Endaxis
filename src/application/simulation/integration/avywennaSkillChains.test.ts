@@ -1,3 +1,4 @@
+import { createTestTrack } from '../../../core/project/fixtures/track';
 import { firstScenarioEnemy } from '../../../core/project/level';
 import { describe, expect, it } from 'vitest';
 import { ActionGraphDefinitionRepository } from '../../../core/compiler/actionGraphDefinitionRepository';
@@ -5,7 +6,7 @@ import { avywenna } from '../../../data/operators/avywenna.generated';
 import { gameDataRepository } from '../../../data/gameDataRepository';
 import { ScenarioSimulationService } from '../scenarioSimulationService';
 import { createEmptyScenario } from '../../../core/project/createProject';
-import { placeSkillGroup } from '../../../ui/timeline/interaction/placeSkillGroup';
+import { placeSkillGroup } from '../../editor/skillGroupPlacement';
 import { skillSettings } from '../../../data/combat/skillSettings';
 
 describe('艾维文娜技能召回与实体回收', () => {
@@ -44,22 +45,10 @@ async function simulate(casts: readonly (readonly [string, number])[]) {
   let scenario = createEmptyScenario('full-operator', '艾维文娜技能链');
   scenario.battle.durationFrames = 600;
   firstScenarioEnemy(scenario).enemy.editable.hp = 1e9;
-  scenario.tracks[0] = {
-    id: 'track:full',
-    operator: {
-      operatorSlug: operator.slug,
-      level: 90,
-      promoted: true,
-      potential: 0,
-      trustLevel: 4,
-      skillLevels: { basicAttack: 12, battleSkill: 12, comboSkill: 12, ultimate: 12 },
-      talentStates: { '0': 2, '1': 2 },
-    },
-    weapon: null,
-    gears: { armor: null, gloves: null, accessory1: null, accessory2: null },
+  scenario.tracks[0] = createTestTrack('track:full', operator.slug, {
+    operator: { talentStates: { '0': 2, '1': 2 } },
     initialState: { ultimateEnergy: 1000, maxUltimateEnergyOverride: 1000 },
-    skillCasts: [],
-  };
+  });
   let serial = 0;
   for (const [skillGroupKey, startFrame] of casts)
     scenario = placeSkillGroup({

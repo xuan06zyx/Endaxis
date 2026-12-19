@@ -1,25 +1,20 @@
-<script setup>
-import { computed } from 'vue';
+<script setup lang="ts">
 import { useI18n } from 'vue-i18n';
 import GameRichTextRenderer from '../../components/GameRichTextRenderer.vue';
+import type { GearAffixPresentationRow } from './gearAffixPresentation';
 
-const props = defineProps({
-  equipment: { type: Object, required: true },
-  affixRows: { type: Array, default: () => [] },
-  gearSetName: { type: String, default: '' },
-  gearSetDescription: { type: String, default: '' },
-});
-
+defineProps<{
+  name: string;
+  affixRows: readonly GearAffixPresentationRow[];
+  gearSetName?: string;
+  gearSetDescription?: string;
+}>();
 const { t, locale } = useI18n();
-
-const setPreview = computed(() =>
-  props.gearSetName ? { name: props.gearSetName, description: props.gearSetDescription } : null,
-);
 </script>
 
 <template>
   <div class="equipment-selection-preview">
-    <div class="equipment-selection-preview__name">{{ equipment.name }}</div>
+    <div class="equipment-selection-preview__name">{{ name }}</div>
     <div v-if="affixRows.length" class="equipment-selection-preview__affixes">
       <div
         v-for="row in affixRows"
@@ -39,16 +34,12 @@ const setPreview = computed(() =>
         <strong class="equipment-selection-preview__value">{{ row.valueText }}</strong>
       </div>
     </div>
-    <div v-if="setPreview" class="equipment-selection-preview__set-bonus">
+    <div v-if="gearSetName" class="equipment-selection-preview__set-bonus">
       <div class="equipment-selection-preview__set-heading">
         <span>{{ t('timelineGrid.equipmentDialog.setBonusTitle') }}</span>
-        <strong>{{ setPreview.name }}</strong>
+        <strong>{{ gearSetName }}</strong>
       </div>
-      <GameRichTextRenderer
-        v-if="setPreview.description"
-        :text="setPreview.description"
-        :locale="locale"
-      />
+      <GameRichTextRenderer v-if="gearSetDescription" :text="gearSetDescription" :locale="locale" />
     </div>
   </div>
 </template>
@@ -56,25 +47,25 @@ const setPreview = computed(() =>
 <style scoped>
 :global(.equipment-selection-preview-popper) {
   max-width: min(440px, calc(100vw - 32px));
-  pointer-events: none;
 }
 
 :global(html[data-theme='light'] .equipment-selection-preview__name) {
-  border-bottom-color: rgba(26, 27, 30, 0.12);
-  color: #1a1b1e;
+  border-bottom-color: var(--ea-border);
+  color: var(--ea-fg);
 }
 
 :global(html[data-theme='light'] .equipment-selection-preview__label),
 :global(html[data-theme='light'] .equipment-selection-preview__set-bonus) {
-  color: rgba(26, 27, 30, 0.86);
+  color: var(--ea-fg-secondary);
 }
 
 :global(html[data-theme='light'] .equipment-selection-preview__marker) {
-  color: rgba(26, 27, 30, 0.72);
+  color: var(--ea-fg-muted);
+  filter: none;
 }
 
 :global(html[data-theme='light'] .equipment-selection-preview__set-heading span) {
-  color: rgba(26, 27, 30, 0.55);
+  color: var(--ea-fg-muted);
 }
 
 :global(.equipment-selection-preview) {
@@ -158,5 +149,17 @@ const setPreview = computed(() =>
 
 :global(.equipment-selection-preview__set-heading strong) {
   color: #2dd4bf;
+}
+
+:global(html[data-theme='light'] .equipment-selection-preview__value) {
+  color: var(--ea-gold-ink);
+}
+
+:global(html[data-theme='light'] .equipment-selection-preview__set-heading strong) {
+  color: var(--ea-gear-accent-fg);
+}
+
+:global(html[data-theme='light'] .equipment-selection-preview__icon) {
+  filter: brightness(0) opacity(0.72);
 }
 </style>

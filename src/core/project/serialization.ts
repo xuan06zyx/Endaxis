@@ -1,9 +1,10 @@
+import { isObject } from './validationHelpers';
 /**
  * 存档与文本/对象输入之间的稳定 I/O 边界。
  * 解析时只识别当前项目格式与旧版异构格式；序列化只接受合法的当前项目。
  */
 import { canUpgradeProjectVersion, upgradeProjectDocument } from './projectUpgrades';
-import type { EndaxisProjectDocument, JsonObject, ScenarioDocument } from './schema';
+import type { EndaxisProjectDocument, ScenarioDocument } from './schema';
 import { PROJECT_SCHEMA_VERSION } from './schema';
 import { validateProjectDocument, type ValidationIssue, type ValidationResult } from './validation';
 import type { GameDataRepository } from '../game-data/gameDataRepository';
@@ -37,10 +38,6 @@ function validateLoadedProject(value: unknown, options: ParseProjectOptions): Va
     : validateProjectWithGameData(value, options.gameDataRepository);
 }
 
-function isObject(value: unknown): value is JsonObject {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
-
 export function inspectProjectInput(value: unknown): ProjectInspection {
   if (!isObject(value)) return { kind: 'unsupported' };
   if (typeof value.schemaVersion === 'number') {
@@ -59,7 +56,7 @@ export function inspectProjectInput(value: unknown): ProjectInspection {
 }
 
 /** JSON 无法直接表示无穷数；保留原生曲线切线，避免保存后变成 null。 */
-function encodeProjectNumber(_key: string, value: unknown): unknown {
+export function encodeProjectNumber(_key: string, value: unknown): unknown {
   if (value === Infinity) return { $endaxisNumber: 'Infinity' };
   if (value === -Infinity) return { $endaxisNumber: '-Infinity' };
   return value;

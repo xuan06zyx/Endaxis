@@ -13,7 +13,6 @@ const props = withDefaults(
   defineProps<{
     modelValue: boolean;
     lockScroll?: boolean;
-    inherited?: boolean;
   }>(),
   { lockScroll: true },
 );
@@ -41,12 +40,8 @@ const options = computed(() => [
   {
     mode: 'currentKeepLoadout' as const,
     icon: 'loadout',
-    title: t(props.inherited ? 'reset.currentKeepInheritance' : 'reset.currentKeepLoadout'),
-    description: t(
-      props.inherited
-        ? 'reset.currentKeepInheritanceDescription'
-        : 'reset.currentKeepLoadoutDescription',
-    ),
+    title: t('reset.currentKeepLoadout'),
+    description: t('reset.currentKeepLoadoutDescription'),
   },
   {
     mode: 'current' as const,
@@ -321,10 +316,8 @@ function confirm() {
 }
 
 :global(html[data-theme='light'] .timeline-reset-dialog) {
-  --ea-panel-bg: #fff;
-  --ea-fg: #202020;
-  --ea-text-muted: #676767;
-  --ea-border: rgba(0, 0, 0, 0.16);
+  --ea-panel-bg: var(--ea-dialog-bg);
+  --ea-text-muted: var(--ea-fg-muted);
 }
 
 :global(html[data-theme='light'] .timeline-reset-option__radio) {
@@ -334,6 +327,6 @@ function confirm() {
 :global(
   html[data-theme='light'] .timeline-reset-option[aria-checked='true'] .timeline-reset-option__radio
 ) {
-  box-shadow: inset 0 0 0 3px #fff;
+  box-shadow: inset 0 0 0 3px var(--ea-dialog-bg);
 }
 </style>

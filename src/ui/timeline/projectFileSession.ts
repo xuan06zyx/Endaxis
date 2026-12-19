@@ -1,13 +1,7 @@
 import { onScopeDispose, ref, toRaw } from 'vue';
 import type { ProjectEditorSession } from '../../application/editor/projectEditorSession';
-import { serializeProjectDocument } from '../../core/project/serialization';
 import { queueBrowserSave } from '../../desktop/browserSaveBridge';
-import { decompressProjectCode, downloadBlob, projectFilename } from './timelineExport';
-import {
-  selectProjectExportScope,
-  type ExportScenarioScope,
-} from '../../application/editor/projectTransfer';
-export { selectProjectExportScope } from '../../application/editor/projectTransfer';
+import { decompressProjectCode } from './timelineExport';
 import { readProjectCodeFromPng } from './pngProjectData';
 import type { BattleInputRecording } from '../../core/input-recording/battleInputRecording';
 import type { RecordedButtonPress } from '../../core/input-recording/recordedButtonPresses';
@@ -26,7 +20,7 @@ export function useProjectFileSession(
   let pendingBrowserSaves = 0;
   const projectFileReader = createProjectFileReader(() => projectSession.snapshot.revision);
   const unsubscribe = projectSession.subscribe(snapshot => {
-    if (options.persistToBrowser) {
+    if (options.persistToBrowser && !projectSession.readOnly) {
       pendingBrowserSaves += 1;
       void queueBrowserSave(snapshot.project).then(
         () => {
@@ -41,18 +35,6 @@ export function useProjectFileSession(
       );
     }
   });
-  function exportProjectFile(filename?: string, scope: ExportScenarioScope = 'all') {
-    const project = selectProjectExportScope(projectSession.snapshot.project, scope);
-    const content = serializeProjectDocument(project, true);
-    const activeScenario = project.scenarios.find(value => value.id === project.activeScenarioId);
-    const fileBase = (activeScenario?.name ?? project.activeScenarioId)
-      .replace(/[^A-Za-z0-9._-]+/g, '-')
-      .replace(/^-+|-+$/g, '');
-    downloadProjectJson(
-      content,
-      filename === undefined ? `${fileBase || 'endaxis-project'}.json` : projectFilename(filename),
-    );
-  }
   function protectPendingBrowserSave(event: BeforeUnloadEvent) {
     if (!options.persistToBrowser || (pendingBrowserSaves === 0 && browserSaveError.value === null))
       return;
@@ -68,12 +50,12 @@ export function useProjectFileSession(
   return {
     browserSaveError,
     projectFileReader,
-    exportProjectFile,
   };
 }
 
-/** File selection is replaceable work: only the newest read may reach project parsing.
- * A revision protects intervening edits, including an undo back to the same document object. */
+export class ProjectChangedDuringImport extends Error {}
+
+/** 文件、分享码与选择窗口共享一条可取消的导入流程。期间的编辑和撤销都使旧选择失效。 */
 export function createProjectFileReader(getProjectRevision: () => number) {
   let active: AbortController | undefined;
   let disposed = false;
@@ -87,7 +69,7 @@ export function createProjectFileReader(getProjectRevision: () => number) {
       const content = await readContent(request.signal);
       if (request.signal.aborted) return null;
       if (revision !== getProjectRevision()) {
-        throw new Error('读取文件期间当前项目已变化，请重新加载');
+        throw new ProjectChangedDuringImport('Project changed during import');
       }
       return content;
     } catch (error) {
@@ -152,9 +134,4 @@ async function readWithImportWorker(
     if (abort) signal?.removeEventListener('abort', abort);
     worker.terminate();
   }
-}
-
-/** 触发浏览器下载，不把点击等同于持久化备份；对象 URL 保留到浏览器消费后再释放。 */
-export function downloadProjectJson(content: string, filename: string): void {
-  downloadBlob(new Blob([content], { type: 'application/json' }), filename);
 }

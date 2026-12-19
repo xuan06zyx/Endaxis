@@ -8,7 +8,10 @@ import { skillFixture } from '../../../test/skillFixture';
 import { describe, expect, it } from 'vitest';
 import { createEmptyScenario } from '../../../core/project/createProject';
 import type { ScenarioDocument, SkillCastDocument } from '../../../core/project/schema';
-import type { TimelineDocumentIdAllocator, TimelineDocumentIdKind } from './placeSkillGroup';
+import type {
+  TimelineDocumentIdAllocator,
+  TimelineDocumentIdKind,
+} from '../../../application/editor/projectDocumentIdAllocator';
 import { copyTimelineActions, copyTimelineItems, pasteTimelineActions } from './timelineClipboard';
 import { collectTimelineItems, timelineItemKey } from './timelineItems';
 
@@ -265,6 +268,12 @@ describe('timelineClipboard', () => {
     expect(() =>
       pasteTimelineActions(original, clipboard, -original.battle.prepFrames - 1, ids()),
     ).toThrow('visible timeline');
+    const shorter = scenario();
+    shorter.battle = { ...shorter.battle, prepFrames: 0, durationFrames: 14 };
+    const selection = copyTimelineActions(original, new Set(['cast:1', 'cast:2']))!;
+    const result = pasteTimelineActions(shorter, selection, 0, ids());
+    expect(result.rejection).toBe('insufficientSpace');
+    expect(result.scenario).toBe(shorter);
     expect(original.tracks[0]!.skillCasts).toHaveLength(3);
   });
 });

@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import { loadoutText } from './loadoutText';
+import { useTimelineEditorAccess } from '@/ui/timeline/timelineEditorAccess';
+import { createUuid } from '../../../platform/uuid';
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { ElMessage, ElMessageBox } from 'element-plus';
@@ -16,7 +19,7 @@ import {
   EaTooltip,
 } from '@/design-system';
 import { EditPen, Refresh, Search } from '@element-plus/icons-vue';
-import { getOperatorGameName, getWeaponGameName, getGearPieceGameName } from '../../gameText';
+
 import InputRegionBoundary from '../../keyboard/InputRegionBoundary.vue';
 import OperatorPresetBuildSummary from './OperatorPresetBuildSummary.vue';
 import OperatorPresetOperatorFilter from './OperatorPresetOperatorFilter.vue';
@@ -26,20 +29,22 @@ import {
   type OperatorBuildPreset,
 } from '../../../application/editor/operatorBuildPreset';
 import {
+  isOperatorPresetChange,
   loadOperatorBuildPresets,
   saveOperatorBuildPresets,
 } from '../../../data/browserOperatorBuildPresets';
-import { orderByOperatorDirectory } from '../../appearance/operatorGroups';
+import { orderByOperatorDirectory } from '../../appearance/loadout';
 import type {
   GameDataRepository,
   GameDataBrowser,
 } from '../../../core/game-data/gameDataRepository';
 import type { TrackDocument } from '../../../core/project/schema';
 
+const { scenarioReadOnly } = useTimelineEditorAccess();
+
 const props = defineProps<{
   track: TrackDocument | null;
   gameData: GameDataRepository & Partial<Pick<GameDataBrowser, 'getOperators'>>;
-  readOnly: boolean;
   suspended?: boolean;
   apply: (preset: OperatorBuildPreset) => void;
 }>();
@@ -49,6 +54,7 @@ const emit = defineEmits<{
   exportPresets: [operatorSlug: string | undefined];
 }>();
 const { t, locale } = useI18n();
+const names = computed(() => loadoutText(props.gameData, locale.value));
 const panel = ref<HTMLElement>();
 let scrollPosition = 0;
 const currentExpanded = ref(false);
@@ -78,11 +84,9 @@ const filteredPresets = computed(() => {
       !query ||
       [
         preset.name,
-        getOperatorGameName(operator.operatorSlug, locale.value),
-        weapon ? getWeaponGameName(weapon.weaponSlug, locale.value) : '',
-        ...Object.values(gears).map(gear =>
-          gear ? getGearPieceGameName(gear.gearSlug, locale.value) : '',
-        ),
+        names.value.operator(operator.operatorSlug),
+        weapon ? names.value.weapon(weapon.weaponSlug) : '',
+        ...Object.values(gears).map(gear => (gear ? names.value.gear(gear.gearSlug) : '')),
       ].some(value => value.toLocaleLowerCase().includes(query))
     );
   });
@@ -103,10 +107,11 @@ const groups = computed(() => {
 });
 function beginSave() {
   const base = t('operatorPresets.defaultName', {
-    operator: getOperatorGameName(props.track!.operator!.operatorSlug, locale.value),
+    operator: names.value.operator(props.track!.operator!.operatorSlug),
   });
   let index = 1;
-  while (presets.value.some(p => p.name === `${base} ${index}`)) index++;
+  const used = new Set(presets.value.map(p => p.name));
+  while (used.has(`${base} ${index}`)) index++;
   name.value = `${base} ${index}`;
   saving.value = true;
 }
@@ -118,8 +123,7 @@ async function updatePreset(preset: OperatorBuildPreset) {
     return;
   const build = captureOperatorBuild(props.track!);
   if (!(await confirmChange(t('operatorPresets.updateConfirm', { name: preset.name })))) return;
-  if (write(items => items.map(item => (item.id === preset.id ? { ...item, build } : item))))
-    ElMessage.success(t('operatorPresets.updated'));
+  if (write(preset, { ...preset, build })) ElMessage.success(t('operatorPresets.updated'));
 }
 function refresh() {
   try {
@@ -143,16 +147,36 @@ watch(
     }
   },
 );
+function onStorage(event: StorageEvent) {
+  if (isOperatorPresetChange(event)) refresh();
+}
 onMounted(() => {
   refresh();
-  window.addEventListener('storage', refresh);
+  window.addEventListener('storage', onStorage);
 });
-onUnmounted(() => window.removeEventListener('storage', refresh));
-function write(update: (items: OperatorBuildPreset[]) => OperatorBuildPreset[]): boolean {
+onUnmounted(() => window.removeEventListener('storage', onStorage));
+function write(previous: OperatorBuildPreset | null, next: OperatorBuildPreset | null): boolean {
   try {
-    const next = update(loadOperatorBuildPresets());
-    saveOperatorBuildPresets(next);
-    presets.value = next;
+    // 确认框和重命名草稿可能比另一个标签页的修改更早。只校验本次改动的预设。
+    const items = loadOperatorBuildPresets();
+    if (previous) {
+      const index = items.findIndex(item => item.id === previous.id);
+      const saved = items[index];
+      if (
+        !saved ||
+        saved.name !== previous.name ||
+        !sameOperatorBuild(saved.build, previous.build)
+      ) {
+        presets.value = items;
+        renaming.value = null;
+        ElMessage.error(t('operatorPresets.changed'));
+        return false;
+      }
+      if (next) items[index] = next;
+      else items.splice(index, 1);
+    } else if (next) items.push(next);
+    saveOperatorBuildPresets(items);
+    presets.value = items;
     return true;
   } catch {
     ElMessage.error(t('operatorPresets.saveError'));
@@ -163,7 +187,7 @@ function save() {
   const label = name.value.trim();
   if (!label || !current.value) return;
   const build = current.value;
-  if (write(items => [...items, { id: crypto.randomUUID(), name: label, build }])) {
+  if (write(null, { id: createUuid(), name: label, build })) {
     if (
       selectedOperator.value !== 'all' &&
       selectedOperator.value !== build.operator.operatorSlug
@@ -190,23 +214,23 @@ async function confirmChange(message: string): Promise<boolean> {
 }
 async function remove(preset: OperatorBuildPreset) {
   if (await confirmChange(t('operatorPresets.deleteConfirm', { name: preset.name })))
-    write(items => items.filter(p => p.id !== preset.id));
+    write(preset, null);
 }
 function beginRename(preset: OperatorBuildPreset) {
   renaming.value = preset;
   renameName.value = preset.name;
 }
 function commitRename() {
-  const id = renaming.value?.id;
+  const preset = renaming.value;
   const label = renameName.value.trim();
-  if (!id || !label || label.length > 60) return;
-  if (write(items => items.map(p => (p.id === id ? { ...p, name: label } : p)))) {
+  if (!preset || !label || label.length > 60) return;
+  if (write(preset, { ...preset, name: label })) {
     renaming.value = null;
     renameName.value = '';
   }
 }
 async function apply(preset: OperatorBuildPreset) {
-  if (props.readOnly) return;
+  if (scenarioReadOnly.value) return;
   if (
     props.track?.operator &&
     props.track.operator.operatorSlug !== preset.build.operator.operatorSlug &&
@@ -279,7 +303,7 @@ async function apply(preset: OperatorBuildPreset) {
               <span class="operator-presets__identity">
                 <strong
                   >{{ t('operatorPresets.current') }} ·
-                  {{ getOperatorGameName(current.operator.operatorSlug, locale) }}</strong
+                  {{ names.operator(current.operator.operatorSlug) }}</strong
                 >
                 <span class="operator-presets__hint"
                   >{{ t('operatorPresets.levelValue', { level: current.operator.level }) }} ·
@@ -363,7 +387,7 @@ async function apply(preset: OperatorBuildPreset) {
           </div>
           <section v-for="group in groups" :key="group.slug" class="operator-presets__group">
             <h3 v-if="selectedOperator === 'all'">
-              {{ getOperatorGameName(group.slug, locale) }} ({{ group.items.length }})
+              {{ names.operator(group.slug) }} ({{ group.items.length }})
             </h3>
             <article v-for="preset in group.items" :key="preset.id" class="operator-presets__card">
               <header class="operator-presets__heading">
@@ -389,12 +413,12 @@ async function apply(preset: OperatorBuildPreset) {
                 <div class="operator-presets__toolbar">
                   <EaButton
                     variant="primary"
-                    :disabled="readOnly || !!error"
+                    :disabled="scenarioReadOnly || !!error"
                     @click="apply(preset)"
                     >{{
                       current && current.operator.operatorSlug !== group.slug
                         ? t('operatorPresets.replaceAndApply', {
-                            operator: getOperatorGameName(group.slug, locale),
+                            operator: names.operator(group.slug),
                           })
                         : t('operatorPresets.apply')
                     }}</EaButton

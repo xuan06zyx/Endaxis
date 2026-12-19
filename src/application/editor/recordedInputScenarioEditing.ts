@@ -9,10 +9,10 @@ import {
 } from '../../core/project/schema';
 import {
   recordedSkillBlockStart,
-  type BattleInputReplayOptions,
   type RecordedPlayerActions,
   type RecordedSkillAction,
-} from '../simulation/replayBattleInputRecording';
+} from '../simulation/recordedPlayerActions';
+import type { BattleInputReplayOptions } from '../simulation/replayBattleInputRecording';
 
 /** 将战斗实际受理的技能写成固定帧块，同时保留当时的玩家操作和该操作选中的技能。 */
 export function materializeRecordedSkills(
@@ -64,14 +64,13 @@ interface PreparedRecordingInference {
 export function prepareRecordedInputInference(
   scenario: ScenarioDocument,
   recording: BattleInputRecording,
-  { offsetFrames, fromFrame: requested, castStartFrames }: InferenceOptions,
+  { offsetFrames, fromFrame, castStartFrames }: InferenceOptions,
 ): PreparedRecordingInference {
-  const fromFrame = Math.max(requested, scenario.inheritance?.frame ?? 0);
-  const clearAll = !scenario.inheritance && fromFrame === 0;
+  const clearAll = fromFrame === 0;
   if (!Number.isSafeInteger(offsetFrames) || Math.abs(offsetFrames) > MAX_BATTLE_DURATION_FRAMES)
     throw new RangeError('录制偏移超出时间轴范围');
   const durationFrames = scenario.battle.durationFrames;
-  if (!Number.isSafeInteger(requested) || requested < 0 || fromFrame > durationFrames + 1)
+  if (!Number.isSafeInteger(fromFrame) || fromFrame < 0 || fromFrame > durationFrames + 1)
     throw new RangeError('重推起点超出时间轴范围');
 
   const retained = new Set<string>();

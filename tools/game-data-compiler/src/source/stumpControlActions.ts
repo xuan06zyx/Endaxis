@@ -1,6 +1,8 @@
+import { defineActionParser } from './actionParser.ts';
 import {
   requireArray,
   requireBoolean,
+  requireActionRecord,
   requireExactFields,
   requireInteger,
   requireNumber,
@@ -8,12 +10,12 @@ import {
   requireString,
 } from './primitives.ts';
 import { parseTargetReferenceSource, type TargetReferenceSource } from './target.ts';
-import { parseScalarSource, type BlackboardLevelValues, type ScalarSource } from './scalar.ts';
+import { parseScalarSource, type BlackboardLevelValues } from './scalar.ts';
 import {
   parseTimeDilationCurveKeys,
   type TimeDilationCurveKeySource,
 } from './timeDilationActions.ts';
-import { parseAdvancedDirectionSource, type AdvancedDirectionSource } from './spatial.ts';
+import { parseAdvancedDirectionSource } from './spatial.ts';
 import {
   readControlledStateDeadOption,
   readAbilityActionReturnTrueMethod,
@@ -69,29 +71,9 @@ export interface BlowOffActionSource {
   readonly deadOption: string;
 }
 
-export interface TakeDownActionSource {
-  readonly kind: 'takeDown';
-  readonly source: TargetReferenceSource;
-  readonly target: TargetReferenceSource;
-  readonly deadOption: string;
-  readonly returnTrueWhen: string;
-}
+export type TakeDownActionSource = ReturnType<typeof parseTakeDownActionSource>;
 
-export interface LaunchUpwardActionSource {
-  readonly kind: 'launchUpward';
-  readonly source: TargetReferenceSource;
-  readonly target: TargetReferenceSource;
-  readonly teammateBigStagger: boolean;
-  readonly floatingDuration: ScalarSource;
-  readonly floatingHeight: ScalarSource;
-  readonly speedFactorMultiplier: number;
-  readonly faceDirection: AdvancedDirectionSource;
-  /** 原生特效配置只保留为来源证据，不进入木桩数值投影。 */
-  readonly airborneEffect: Readonly<Record<string, unknown>>;
-  readonly immobilizedTime: number;
-  readonly deadOption: string;
-  readonly returnTrueWhen: string;
-}
+export type LaunchUpwardActionSource = ReturnType<typeof parseLaunchUpwardActionSource>;
 
 export type StumpControlActionSource =
   | { readonly kind: 'exitControlledState' }
@@ -104,113 +86,49 @@ export type StumpControlActionSource =
   | TakeDownActionSource
   | LaunchUpwardActionSource;
 
-const META = ['$type', 'isEnable', 'priorityLevel', 'priorityOffset', 'serverActionIndex'];
-
 /** 严格保留受控状态动作；固定木桩投影只可在证明目标为敌人后消去。 */
-export function parseTakeDownActionSource(
-  value: unknown,
-  path: string,
-  inheritedBlackboard: BlackboardLevelValues,
-): TakeDownActionSource {
-  const action = requireRecord(value, path);
-  requireExactFields(
-    action,
-    new Set([
-      ...META,
-      'source',
-      'targetSettings',
-      'teammateBigStagger',
-      'duration',
-      'faceDirection',
-      'immobilizedTime',
-      'deadOption',
-      'returnTrueWhen',
-    ]),
-    path,
-  );
-  requireBoolean(action.teammateBigStagger, `${path}.teammateBigStagger`);
-  parseScalarSource(action.duration, `${path}.duration`, inheritedBlackboard);
-  parseAdvancedDirectionSource(action.faceDirection, `${path}.faceDirection`);
-  requireNumber(action.immobilizedTime, `${path}.immobilizedTime`);
-  return {
-    kind: 'takeDown',
-    source: parseTargetReferenceSource(action.source, `${path}.source`),
-    target: parseTargetReferenceSource(action.targetSettings, `${path}.targetSettings`),
-    deadOption: readControlledStateDeadOption(action.deadOption, `${path}.deadOption`),
-    returnTrueWhen: readAbilityActionReturnTrueMethod(
-      action.returnTrueWhen,
-      `${path}.returnTrueWhen`,
-    ),
-  };
-}
+export const parseTakeDownActionSource = defineActionParser(
+  'takeDown',
+  {
+    source: parseTargetReferenceSource,
+    target: ['targetSettings', parseTargetReferenceSource],
+    deadOption: readControlledStateDeadOption,
+    returnTrueWhen: readAbilityActionReturnTrueMethod,
+  },
+  {
+    teammateBigStagger: requireBoolean,
+    duration: parseScalarSource,
+    faceDirection: parseAdvancedDirectionSource,
+    immobilizedTime: requireNumber,
+  },
+);
 
 /**
  * 严格保留 LaunchUpwardAction；它直接进入控制组件，不等同于带破防/Buff 链的
  * AirborneAction。固定木桩投影只能消去已证明目标且 Always 返回的实例。
  */
-export function parseLaunchUpwardActionSource(
-  value: unknown,
-  path: string,
-  inheritedBlackboard: BlackboardLevelValues,
-): LaunchUpwardActionSource {
-  const action = requireRecord(value, path);
-  requireExactFields(
-    action,
-    new Set([
-      ...META,
-      'source',
-      'target',
-      'teammateBigStagger',
-      'floatingDuration',
-      'floatingHeight',
-      'speedFactorMultiplier',
-      'faceDirection',
-      'airborneEffect',
-      'immobilizedTime',
-      'deadOption',
-      'returnTrueWhen',
-    ]),
-    path,
-  );
-  return {
-    kind: 'launchUpward',
-    source: parseTargetReferenceSource(action.source, `${path}.source`),
-    target: parseTargetReferenceSource(action.target, `${path}.target`),
-    teammateBigStagger: requireBoolean(action.teammateBigStagger, `${path}.teammateBigStagger`),
-    floatingDuration: parseScalarSource(
-      action.floatingDuration,
-      `${path}.floatingDuration`,
-      inheritedBlackboard,
-    ),
-    floatingHeight: parseScalarSource(
-      action.floatingHeight,
-      `${path}.floatingHeight`,
-      inheritedBlackboard,
-    ),
-    speedFactorMultiplier: requireNumber(
-      action.speedFactorMultiplier,
-      `${path}.speedFactorMultiplier`,
-    ),
-    faceDirection: parseAdvancedDirectionSource(action.faceDirection, `${path}.faceDirection`),
-    airborneEffect: requireRecord(action.airborneEffect, `${path}.airborneEffect`),
-    immobilizedTime: requireNumber(action.immobilizedTime, `${path}.immobilizedTime`),
-    deadOption: readControlledStateDeadOption(action.deadOption, `${path}.deadOption`),
-    returnTrueWhen: readAbilityActionReturnTrueMethod(
-      action.returnTrueWhen,
-      `${path}.returnTrueWhen`,
-    ),
-  };
-}
+export const parseLaunchUpwardActionSource = defineActionParser('launchUpward', {
+  source: parseTargetReferenceSource,
+  target: parseTargetReferenceSource,
+  teammateBigStagger: requireBoolean,
+  floatingDuration: parseScalarSource,
+  floatingHeight: parseScalarSource,
+  speedFactorMultiplier: requireNumber,
+  faceDirection: parseAdvancedDirectionSource,
+  /** 原生特效配置只保留为来源证据，不进入木桩数值投影。 */
+  airborneEffect: requireRecord,
+  immobilizedTime: requireNumber,
+  deadOption: readControlledStateDeadOption,
+  returnTrueWhen: readAbilityActionReturnTrueMethod,
+});
 
 export function parseEnemyHurtAnimationActionSource(
   value: unknown,
   path: string,
 ): StumpControlActionSource {
-  const action = requireRecord(value, path);
-  requireExactFields(
-    action,
-    new Set([
-      ...META,
+  const action = requireActionRecord(
+    value,
+    [
       'attacker',
       'defender',
       'hurtAnim',
@@ -235,7 +153,7 @@ export function parseEnemyHurtAnimationActionSource(
       'deadTargetFactor',
       'impactValue',
       'overrideSuperArmorLimit',
-    ]),
+    ],
     path,
   );
   return {
@@ -247,10 +165,9 @@ export function parseEnemyHurtAnimationActionSource(
 
 export function parsePullActionSource(value: unknown, path: string): StumpControlActionSource {
   const action = requireRecord(value, path);
-  requireExactFields(
+  requireActionRecord(
     action,
-    new Set([
-      ...META,
+    [
       'targetSettings',
       'pullSpeedUseBb',
       'pullSpeed',
@@ -266,7 +183,7 @@ export function parsePullActionSource(value: unknown, path: string): StumpContro
       'attenuationBySuperArmor',
       'attenuationValues',
       ...('alwaysNext' in action ? ['alwaysNext'] : []),
-    ]),
+    ],
     path,
   );
   const targetType = requireString(action.pullTargetType, `${path}.pullTargetType`);
@@ -288,11 +205,9 @@ export function parsePushBackActionSource(
   path: string,
   inheritedBlackboard: BlackboardLevelValues,
 ): StumpControlActionSource {
-  const action = requireRecord(value, path);
-  requireExactFields(
-    action,
-    new Set([
-      ...META,
+  const action = requireActionRecord(
+    value,
+    [
       'attackerTargetSettings',
       'sourcePointSettings',
       'targetSettings',
@@ -309,7 +224,7 @@ export function parsePushBackActionSource(
       'useCustomCurve',
       'customCurve',
       'curveTemplate',
-    ]),
+    ],
     path,
   );
   for (const key of ['pushBackDistance', 'pushBackTime', 'unmovableTime'] as const)
@@ -350,11 +265,9 @@ export function parseBlowOffEnemyActionSource(
   path: string,
   inheritedBlackboard: BlackboardLevelValues,
 ): BlowOffEnemyActionSource {
-  const action = requireRecord(value, path);
-  requireExactFields(
-    action,
-    new Set([
-      ...META,
+  const action = requireActionRecord(
+    value,
+    [
       'attackerTargetSettings',
       'targetSettings',
       'blowOffDistance',
@@ -365,7 +278,7 @@ export function parseBlowOffEnemyActionSource(
       'totalTime',
       'isExtra',
       'deadOption',
-    ]),
+    ],
     path,
   );
   for (const key of [
@@ -395,11 +308,9 @@ export function parseBlowOffActionSource(
   path: string,
   inheritedBlackboard: BlackboardLevelValues,
 ): BlowOffActionSource {
-  const action = requireRecord(value, path);
-  requireExactFields(
-    action,
-    new Set([
-      ...META,
+  const action = requireActionRecord(
+    value,
+    [
       'attackerTargetSettings',
       'targetSettings',
       'teammateBigStagger',
@@ -413,7 +324,7 @@ export function parseBlowOffActionSource(
       'deadOption',
       'forceMoveColliderToGround',
       'modelHeightRecoverTime',
-    ]),
+    ],
     path,
   );
   for (const key of [
@@ -443,11 +354,9 @@ export function parseTargetHitStopActionSource(
   value: unknown,
   path: string,
 ): StumpControlActionSource {
-  const action = requireRecord(value, path);
-  requireExactFields(
-    action,
-    new Set([
-      ...META,
+  const action = requireActionRecord(
+    value,
+    [
       'affectType',
       'curveKey',
       'useDirectCurve',
@@ -456,7 +365,7 @@ export function parseTargetHitStopActionSource(
       'timeDilationPriority',
       'attacker',
       'target',
-    ]),
+    ],
     path,
   );
   const affectType = requireString(action.affectType, `${path}.affectType`);
@@ -498,8 +407,7 @@ export function parseTargetHitStopActionSource(
 
 /** BreakoutAction 的 ControlledState 分支；动画切换不进入战斗投影。 */
 export function parseBreakoutActionSource(value: unknown, path: string): StumpControlActionSource {
-  const action = requireRecord(value, path);
-  requireExactFields(action, new Set([...META, 'breakOutState', 'animName']), path);
+  const action = requireActionRecord(value, ['breakOutState', 'animName'], path);
   requireString(action.animName, `${path}.animName`);
   if (action.breakOutState !== 'ControlledState')
     throw new Error(`${path}.breakOutState: only ControlledState is projected`);

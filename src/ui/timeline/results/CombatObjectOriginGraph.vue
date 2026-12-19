@@ -2,49 +2,31 @@
 import { computed, nextTick, ref, useId, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { combatObjectKey } from '../../../core/combat/receipt/combatObjectIdentity';
-import type {
-  CombatObjectRef,
-  CombatReceiptEntry,
-} from '../../../core/combat/receipt/combatReceipt';
+import type { CombatObjectRef } from '../../../core/combat/receipt/combatReceipt';
 import { runtimeTargetFromEntityId } from '../../../core/game-data/logicalAbilityEntity';
 import type {
   CombatObjectNode,
   CombatObjectRelation,
 } from '../../../core/projection/combatObjectOrigins';
-import { CombatObjectOrigins } from '../../../core/projection/combatObjectOrigins';
 import { projectHitDamageContribution } from '../../../core/projection/damageContribution';
 import { EaButton, EaDialog, EaSelect, type EaSelectValue } from '../../../design-system/index';
 import InputRegionBoundary from '../../keyboard/InputRegionBoundary.vue';
 import TimelineConnectorStroke from '../components/TimelineConnectorStroke.vue';
-import type { CombatObjectIconResolver } from './combatObjectIcons';
-import type { CombatObjectOwnName } from './combatObjectNames';
+import type { CombatObjectView } from './combatObjectView';
 import { layoutCombatOriginGraph, type OriginRelationFilter } from './combatOriginGraphLayout';
 
-const props = defineProps<{
-  kind?: 'damage' | 'status';
-  origins?: CombatObjectOrigins;
-  /** 未提供现成索引时，首次打开图再为这份固定结果建立索引。 */
-  receiptEntries?: readonly CombatReceiptEntry[];
-  sequence: number;
-  root?: CombatObjectRef;
-  operatorLabel?: (operatorId: string) => string;
-  objectName?: CombatObjectOwnName;
-  objectIcon?: CombatObjectIconResolver;
-  actionPresentation?: (
-    ownerId: string,
-    actionId: string,
-  ) => { name: string; kind: string } | undefined;
-}>();
+const props = defineProps<
+  CombatObjectView & {
+    kind?: 'damage' | 'status';
+    sequence: number;
+    root?: CombatObjectRef;
+  }
+>();
 const { t, te } = useI18n();
 const title = computed(() =>
   t(props.kind === 'damage' ? 'objectOrigins.damageTitle' : 'objectOrigins.statusTitle'),
 );
 const open = ref(false);
-const origins = computed(
-  () =>
-    props.origins ??
-    (open.value && props.receiptEntries ? new CombatObjectOrigins(props.receiptEntries) : null),
-);
 const filter = ref<OriginRelationFilter>('buffChanges');
 const selection = ref(0);
 const failedIcons = ref(new Set<string>());
@@ -94,24 +76,24 @@ function selectRelation(value: EaSelectValue | EaSelectValue[]) {
   if (typeof value === 'string') filter.value = value as OriginRelationFilter;
 }
 const graph = computed(() =>
-  open.value && origins.value
-    ? layoutCombatOriginGraph(origins.value, props.sequence, filter.value, 128, props.root)
+  open.value
+    ? layoutCombatOriginGraph(props.origins, props.sequence, filter.value, 128, props.root)
     : null,
 );
 const chosen = computed(() => graph.value?.nodes[selection.value]?.object);
 const contribution = computed(() => {
-  if (!open.value || !origins.value) return undefined;
+  if (!open.value) return undefined;
   if (props.root && props.root.kind !== 'receipt') return undefined;
-  const hit = origins.value.get({ kind: 'receipt', sequence: props.sequence });
+  const hit = props.origins.get({ kind: 'receipt', sequence: props.sequence });
   const source = hit.fact?.sourceId;
   if (source === undefined) return undefined;
-  const operator = origins.value.providerOperator(
-    origins.value.get(runtimeTargetFromEntityId(source)),
+  const operator = props.origins.providerOperator(
+    props.origins.get(runtimeTargetFromEntityId(source)),
     props.sequence,
   );
   return operator === undefined
     ? undefined
-    : projectHitDamageContribution(origins.value, hit, operator);
+    : projectHitDamageContribution(props.origins, hit, operator);
 });
 const chosenContribution = computed(() => {
   const keys = new Set(chosenModifiers.value.map(item => combatObjectKey(item.node.ref)));
@@ -133,7 +115,7 @@ const chosenFact = computed(() =>
     ? chosen.value.fact
     : undefined,
 );
-watch([origins, () => props.sequence, () => props.root, filter], async () => {
+watch([() => props.origins, () => props.sequence, () => props.root, filter], async () => {
   selection.value = 0;
   await nextTick();
   focusRoot();
@@ -218,7 +200,7 @@ function description(node: CombatObjectNode): string {
     case 'action':
       return object.actionId;
     case 'operator':
-      return props.operatorLabel?.(object.operatorId) ?? object.operatorId;
+      return props.operatorLabel(object.operatorId);
     case 'buff':
       return `${object.ownerId} / #${object.instanceId}`;
     case 'abilityEntity':
@@ -231,7 +213,7 @@ function description(node: CombatObjectNode): string {
     case 'godEntity':
       return '—';
     case 'enemy':
-      return props.operatorLabel?.(object.enemyId) ?? object.enemyId;
+      return props.operatorLabel(object.enemyId);
   }
 }
 
@@ -564,7 +546,6 @@ function changeSummary(node: CombatObjectNode): string | undefined {
   --origin-edge-owned: #69ad8a;
   --origin-grid-dot: rgba(255, 255, 255, 0.13);
   --origin-node-default: #8999ad;
-  --origin-node-buff: var(--ea-gold);
   --origin-node-ability: #a78bfa;
   --origin-node-operator: #69ad8a;
   display: grid;
@@ -575,14 +556,14 @@ function changeSummary(node: CombatObjectNode): string | undefined {
   border-radius: var(--ea-control-radius);
   overflow: hidden;
 }
-:global(html[data-theme='light'] .graph-workspace) {
-  --origin-edge-default: #68798c;
-  --origin-edge-produced: #356b9d;
-  --origin-edge-owned: #367859;
-  --origin-grid-dot: rgba(26, 27, 30, 0.14);
-  --origin-node-default: #68798c;
-  --origin-node-ability: #7954b6;
-  --origin-node-operator: #367859;
+html[data-theme='light'] .graph-workspace {
+  --origin-edge-default: var(--ea-fg-muted);
+  --origin-edge-produced: var(--ea-accent);
+  --origin-edge-owned: var(--ea-success);
+  --origin-grid-dot: var(--ea-grid-line);
+  --origin-node-default: var(--ea-fg-muted);
+  --origin-node-ability: var(--ea-purple);
+  --origin-node-operator: var(--ea-success);
 }
 .graph-canvas {
   position: relative;
@@ -648,7 +629,7 @@ function changeSummary(node: CombatObjectNode): string | undefined {
 }
 .graph-node[data-kind='buff'],
 .graph-node[data-kind='globalBuff'] {
-  border-left-color: var(--origin-node-buff);
+  border-left-color: var(--ea-gold-line, var(--ea-gold));
 }
 .graph-node[data-kind='abilityEntity'] {
   border-left-color: var(--origin-node-ability);

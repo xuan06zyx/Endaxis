@@ -11,11 +11,11 @@ import { snapSkillPlacementDelta } from './hideUiPlacement';
 afterEach(() => vi.unstubAllGlobals());
 
 function fixture(
-  readOnly = false,
-  minimumInputFrame = 0,
+  locked = false,
   blocked = false,
   preparation: 'collapsed' | 'expanded' | null = null,
   resolveDelta?: (plan: TimelineMovePlan, delta: number) => number | null,
+  readOnly = false,
 ) {
   const events = new EventTarget();
   class Lane {
@@ -52,14 +52,11 @@ function fixture(
       },
     ],
   };
-  if (minimumInputFrame > 0)
-    original.inheritance = { sourceScenarioId: 'source', frame: minimumInputFrame };
-  if (readOnly) original.tracks[0]!.skillCasts[0]!.presentation = { locked: true };
+  if (locked) original.tracks[0]!.skillCasts[0]!.presentation = { locked: true };
   const pointerFrame = vi.fn((x: number) => x);
   const scenario = shallowRef(original);
   const actionSelection = shallowRef(createEmptyTimelineActionSelection());
   const interactionSession = createInteractionSession();
-  const simulationService = { beginInteractiveSession: vi.fn(), endInteractiveSession: vi.fn() };
   const session = createScenarioEditorSession(original);
   session.subscribe(snapshot => {
     scenario.value = snapshot.scenario;
@@ -74,11 +71,11 @@ function fixture(
   const scope = effectScope();
   const movement = scope.run(() =>
     useTimelineItemMove({
+      readOnly: shallowRef(readOnly),
       scenario,
       items: computed(() => collectTimelineItems(scenario.value)),
       selection: actionSelection,
       interactionSession,
-      simulationService,
       viewport: shallowRef(null),
       pointerFrame,
       snapFrames: shallowRef(1),
@@ -118,7 +115,7 @@ function fixture(
     );
   move();
   expect(scenario.value.tracks[0]!.skillCasts[0]!.placement.startFrame).toBe(
-    readOnly || blocked ? 10 : 30,
+    locked || blocked || readOnly ? 10 : 30,
   );
   return {
     scenario,
@@ -131,7 +128,6 @@ function fixture(
     simulateNow,
     movement,
     interactionSession,
-    simulationService,
     commitScenario,
     scope,
     move,
@@ -148,8 +144,19 @@ function fixture(
 }
 
 describe('timeline item move lifecycle', () => {
+  it('keeps read-only documents intact during pointer movement', () => {
+    const f = fixture(false, false, null, undefined, true);
+    f.finish();
+    expect(f.scenario.value).toBe(f.original);
+    expect(f.interactionSession.current).toBeNull();
+    expect(f.movement.gesture.value).toBeNull();
+    expect(f.simulateNow).not.toHaveBeenCalled();
+    expect(f.commitScenario).not.toHaveBeenCalled();
+    f.scope.stop();
+  });
+
   it('snaps the preview and committed input before simulation, with one undo step', async () => {
-    const f = fixture(false, 0, false, null, (plan, delta) =>
+    const f = fixture(false, false, null, (plan, delta) =>
       snapSkillPlacementDelta(
         plan.anchors.map(item => item.frame!),
         delta,
@@ -212,9 +219,9 @@ describe('timeline item move lifecycle', () => {
   });
 
   it('交互被屏障阻止时不遗留拖动状态或启动模拟', () => {
-    const f = fixture(false, 0, true);
+    const f = fixture(false, true);
     expect(f.movement.gesture.value).toBeNull();
-    expect(f.simulationService.beginInteractiveSession).not.toHaveBeenCalled();
+    expect(f.simulateNow).not.toHaveBeenCalled();
     f.unblock();
     f.begin();
     f.move();
@@ -260,7 +267,6 @@ describe('timeline item move lifecycle', () => {
       f.finish();
       await vi.waitFor(() => expect(f.movement.gesture.value).toBeNull());
       expect(f.interactionSession.current).toBeNull();
-      expect(f.simulationService.endInteractiveSession).toHaveBeenCalledTimes(1);
       expect(error).toHaveBeenCalled();
     } finally {
       error.mockRestore();
@@ -308,26 +314,18 @@ describe('timeline item move lifecycle', () => {
     f.scope.stop();
   });
 
-  it('拖入冻结历史时停在继承帧，仍可向后拖动', () => {
-    const f = fixture(false, 5);
-    f.move(-100);
-    expect(f.scenario.value.tracks[0]!.skillCasts[0]!.placement.startFrame).toBe(5);
-    f.move(40);
-    expect(f.scenario.value.tracks[0]!.skillCasts[0]!.placement.startFrame).toBe(40);
-    f.scope.stop();
-  });
   it('准备区折叠时技能拖动停在 0 帧，展开后可拖进准备区', () => {
-    const collapsed = fixture(false, 0, false, 'collapsed');
+    const collapsed = fixture(false, false, 'collapsed');
     collapsed.move(-100);
     expect(collapsed.scenario.value.tracks[0]!.skillCasts[0]!.placement.startFrame).toBe(0);
     collapsed.scope.stop();
 
-    const expanded = fixture(false, 0, false, 'expanded');
+    const expanded = fixture(false, false, 'expanded');
     expanded.move(-100);
     expect(expanded.scenario.value.tracks[0]!.skillCasts[0]!.placement.startFrame).toBe(-30);
     expanded.scope.stop();
   });
-  it('提交被拒绝时撤销预览，不能留下被判为历史输入的非法位置', async () => {
+  it('提交被拒绝时撤销预览，恢复原始位置', async () => {
     const f = fixture();
     f.commitScenario.mockReturnValue(false);
     f.finish();
@@ -336,11 +334,11 @@ describe('timeline item move lifecycle', () => {
     expect(f.interactionSession.current).toBeNull();
     f.scope.stop();
   });
-  it('只读输入不启动预览或交互模拟，也不提交修改', () => {
+  it('位置锁定的技能不启动预览或交互模拟，也不提交修改', () => {
     const f = fixture(true);
     expect(f.scenario.value).toBe(f.original);
     expect(f.interactionSession.current).toBeNull();
-    expect(f.simulationService.beginInteractiveSession).not.toHaveBeenCalled();
+    expect(f.simulateNow).not.toHaveBeenCalled();
     expect(f.commitScenario).not.toHaveBeenCalled();
     f.scope.stop();
   });
@@ -350,12 +348,10 @@ describe('timeline item move lifecycle', () => {
     f.movement.cancel();
     expect(f.scenario.value).toBe(f.original);
     expect(f.interactionSession.current).toBeNull();
-    expect(f.simulationService.endInteractiveSession).toHaveBeenCalledTimes(1);
     f.move();
     expect(f.scenario.value).toBe(f.original);
     expect(f.commitScenario).not.toHaveBeenCalled();
     f.scope.stop();
-    expect(f.simulationService.endInteractiveSession).toHaveBeenCalledTimes(1);
   });
 
   it('discards the old preview on project replacement without restoring the old scenario', () => {
@@ -367,7 +363,6 @@ describe('timeline item move lifecycle', () => {
     f.scope.stop();
     expect(f.scenario.value).toBe(replacement);
     expect(f.movement.gesture.value).toBeNull();
-    expect(f.simulationService.endInteractiveSession).toHaveBeenCalledTimes(1);
     expect(f.commitScenario).not.toHaveBeenCalled();
   });
 });

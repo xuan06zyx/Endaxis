@@ -1,3 +1,4 @@
+import { mapSkillCasts } from '../../core/project/scenarioTracks';
 import {
   projectBattleInputFrames,
   type BattleInputFrame,
@@ -5,49 +6,18 @@ import {
 } from '../../core/input-recording/battleInputRecording';
 import type { RecordedSkillButtonEvent } from '../../core/combat/skills/recordedSkillButtons';
 import type { RecordedAttackButtonChange } from '../../core/combat/skills/recordedAttackInput';
-import type { CombatReceiptEntry } from '../../core/combat/receipt/combatReceipt';
 import { COMBAT_FRAMES_PER_SECOND } from '../../core/combat/time/combatClock';
 import { MAX_BATTLE_DURATION_FRAMES, type ScenarioDocument } from '../../core/project/schema';
-import type { PlayerSkillInput } from '../../core/game-data/operatorDefinition';
 import { resolveScenarioInitialFrame } from '../../core/project/skillCastPlacement';
-import { CombatInputSchedule, type ScheduledCombatFrameInput } from './combatInputSchedule';
+import type { ScheduledCombatFrameInput } from './combatInputSchedule';
 import { assertScenarioSimulationEndFrame } from './runStandardPlayerDamageScenarioSimulation';
 import type { ScenarioSimulationService } from './scenarioSimulationService';
-
-interface RecordedPlayerAction {
-  readonly operatorId: string;
-  readonly frame: number;
-  readonly pressIndex: number;
-}
-
-export type RecordedControlSwitchAction = RecordedPlayerAction;
-export type RecordedJumpAction = RecordedPlayerAction;
-
-export interface RecordedSkillAction extends RecordedPlayerAction {
-  readonly action: PlayerSkillInput;
-  readonly skillId: string;
-  /** 本次录制中独立受理、随后转为下落攻击的跳跃。技能受理时间仍在 frame。 */
-  readonly jumpFrame?: number;
-}
-
-export function recordedSkillBlockStart(action: RecordedSkillAction): number {
-  return action.jumpFrame ?? action.frame;
-}
-
-function jumpKey(operatorId: string, frame: number): string {
-  return `${frame}:${operatorId}`;
-}
-
-export interface RecordedDodgeAction extends RecordedPlayerAction {
-  readonly direction: 'forward' | 'backward';
-}
-
-export interface RecordedPlayerActions {
-  readonly skills: readonly RecordedSkillAction[];
-  readonly controlSwitches: readonly RecordedControlSwitchAction[];
-  readonly dodges: readonly RecordedDodgeAction[];
-  readonly jumps: readonly RecordedJumpAction[];
-}
+import {
+  jumpKey,
+  projectRecordedPlayerActions,
+  recordedSkillBlockStart,
+  type RecordedSkillAction,
+} from './recordedPlayerActions';
 
 export interface BattleInputReplayOptions {
   readonly fromFrame?: number;
@@ -64,17 +34,28 @@ export function replayBattleInputRecording(
   offsetFrames = 0,
   options: BattleInputReplayOptions = {},
 ) {
-  const requested = options.fromFrame ?? 0;
-  if (!Number.isSafeInteger(requested) || requested < 0)
+  if (!Number.isSafeInteger(offsetFrames) || Math.abs(offsetFrames) > MAX_BATTLE_DURATION_FRAMES)
+    throw new RangeError('录制偏移超出时间轴范围');
+  const endFrame = options.endFrame ?? scenario.battle.durationFrames;
+  assertScenarioSimulationEndFrame(scenario, endFrame);
+  const fromFrame = options.fromFrame ?? 0;
+  if (
+    !Number.isSafeInteger(fromFrame) ||
+    fromFrame < 0 ||
+    fromFrame > scenario.battle.durationFrames + 1
+  )
     throw new RangeError('重推起点超出时间轴范围');
-  const fromFrame = Math.max(requested, scenario.inheritance?.frame ?? 0);
-  const request = { ...options, fromFrame };
   const samples = projectBattleInputFrames(recording, COMBAT_FRAMES_PER_SECOND);
   const jumpFrames = new Set(
     samples.filter(sample => sample.jumpPressed).map(sample => sample.frame + offsetFrames),
   );
   const run = (document: ScenarioDocument, pass: ReplayPass) =>
-    runRecording(service, document, { recording, samples, offsetFrames }, request, pass);
+    runRecording(
+      service,
+      document,
+      { recording, samples, offsetFrames, fromFrame, endFrame },
+      pass,
+    );
   const plungeAnchors = new Map<string, number>();
   const probeCastIds = new Set<string>();
   if (fromFrame > 0) {
@@ -101,18 +82,12 @@ export function replayBattleInputRecording(
   let consumed: readonly RecordedSkillAction[] = [];
   const pairedJumps = new Set<number>();
   if (plungeAnchors.size) {
-    const probeTracks = scenario.tracks.map(
-      track =>
-        track && {
-          ...track,
-          skillCasts: track.skillCasts.map(cast =>
-            probeCastIds.has(cast.id)
-              ? { ...cast, presentation: { ...cast.presentation, disabled: true } }
-              : cast,
-          ),
-        },
-    ) as ScenarioDocument['tracks'];
-    const probe = run({ ...scenario, tracks: probeTracks }, { probe: plungeAnchors });
+    const probeScenario = mapSkillCasts(scenario, cast =>
+      probeCastIds.has(cast.id)
+        ? { ...cast, presentation: { ...cast.presentation, disabled: true } }
+        : cast,
+    );
+    const probe = run(probeScenario, { probe: plungeAnchors });
     for (const entry of probe.session.runtime.readHistory().entries()) {
       if (
         entry.event === 'PlayerJumpAccepted' &&
@@ -142,28 +117,18 @@ function runRecording(
     recording,
     samples,
     offsetFrames,
+    fromFrame,
+    endFrame,
   }: {
     recording: BattleInputRecording;
     samples: readonly BattleInputFrame[];
     offsetFrames: number;
+    fromFrame: number;
+    endFrame: number;
   },
-  options: BattleInputReplayOptions,
   { consumed = [], pairedJumps, probe }: ReplayPass,
 ) {
-  if (!Number.isSafeInteger(offsetFrames) || Math.abs(offsetFrames) > MAX_BATTLE_DURATION_FRAMES)
-    throw new RangeError('录制偏移超出时间轴范围');
-  const endFrame = options.endFrame ?? scenario.battle.durationFrames;
-  assertScenarioSimulationEndFrame(scenario, endFrame);
-  const fromFrame = options.fromFrame ?? 0;
-  if (
-    !Number.isSafeInteger(fromFrame) ||
-    fromFrame < 0 ||
-    fromFrame > scenario.battle.durationFrames + 1
-  )
-    throw new RangeError('重推起点超出时间轴范围');
-  // 继承方案已包含冻结的历史输入；本次从头执行这些输入，恢复分界帧的战斗状态。
-  const { inheritance, ...sessionScenario } = scenario;
-  const plan = service.compileInputSchedule(sessionScenario);
+  const plan = service.compileInputSchedule(scenario);
   const frames = new Map<number, ScheduledCombatFrameInput>(
     plan.inputs.map(input => [input.frame, input]),
   );
@@ -240,7 +205,6 @@ function runRecording(
     }
     if (sample.sampleIndex === null) continue;
     if (
-      frame >= Math.max(0, inheritance?.frame ?? 0) &&
       sample.jumpPressed &&
       (!probeFrames || probeFrames.has(frame)) &&
       !pairedJumps?.has(frame) &&
@@ -327,8 +291,13 @@ function runRecording(
   }
   const inputs = [...frames.values()].sort((a, b) => a.frame - b.frame);
   const firstFrame = Math.min(resolveScenarioInitialFrame(scenario), inputs[0]?.frame ?? 0);
-  const session = service.createInputCombatSession(sessionScenario, firstFrame, endFrame);
-  const schedule = new CombatInputSchedule(session, inputs, plan.groups, plan.customSkillPrograms);
+  const schedule = service.createScheduledCombat(
+    scenario,
+    { ...plan, inputs },
+    firstFrame,
+    endFrame,
+  );
+  const { session } = schedule;
   if (fromFrame > firstFrame)
     schedule.advanceToFrame(Math.min(endFrame, fromFrame - 1), probe ? 'airAttackProbe' : true);
   if (probe) {
@@ -347,52 +316,4 @@ function runRecording(
     actions.skills = actions.skills.filter(skill => recordedSkillBlockStart(skill) >= fromFrame);
   actions.jumps = actions.jumps.filter(jump => jump.frame >= fromFrame);
   return { session, ...actions };
-}
-
-export function projectRecordedPlayerActions(entries: Iterable<CombatReceiptEntry>) {
-  const skills: (RecordedSkillAction & { castId: string })[] = [];
-  const controlSwitches: RecordedControlSwitchAction[] = [];
-  const dodges: RecordedDodgeAction[] = [];
-  const unpairedJumps = new Map<string, RecordedJumpAction>();
-  for (const entry of entries) {
-    if (
-      entry.event !== 'PlayerSkillStarted' &&
-      entry.event !== 'PlayerControlSwitchAccepted' &&
-      entry.event !== 'PlayerDodgeAccepted' &&
-      entry.event !== 'PlayerJumpAccepted'
-    )
-      continue;
-    const pressIndex = entry.data?.pressIndex;
-    if (!entry.sourceId || typeof pressIndex !== 'number')
-      throw new Error(`录制操作 ${entry.event} 的回执缺少干员或按压来源`);
-    const source = { operatorId: entry.sourceId, frame: entry.frame, pressIndex };
-    if (entry.event === 'PlayerSkillStarted') {
-      const skillId = entry.data?.skillId;
-      const action = entry.data?.action;
-      const castId = entry.data?.castId;
-      if (
-        typeof castId !== 'string' ||
-        typeof skillId !== 'string' ||
-        (action !== 'basicAttack' &&
-          action !== 'battleSkill' &&
-          action !== 'ultimate' &&
-          action !== 'comboSkill')
-      )
-        throw new Error('录制施放回执缺少技能或输入类型');
-      const jumpFrame = entry.data?.jumpFrame;
-      // 起跳可能已由手排或固化标记执行，此时只固化剩余的空中普攻。
-      const usesRecordedJump =
-        typeof jumpFrame === 'number' &&
-        unpairedJumps.delete(jumpKey(source.operatorId, jumpFrame));
-      skills.push({ ...source, action, skillId, castId, ...(usesRecordedJump && { jumpFrame }) });
-    } else if (entry.event === 'PlayerDodgeAccepted') {
-      const direction = entry.data?.direction;
-      if (direction !== 'forward' && direction !== 'backward')
-        throw new Error('录制闪避回执缺少方向');
-      dodges.push({ ...source, direction });
-    } else if (entry.event === 'PlayerJumpAccepted') {
-      unpairedJumps.set(jumpKey(source.operatorId, source.frame), source);
-    } else controlSwitches.push(source);
-  }
-  return { skills, controlSwitches, dodges, jumps: [...unpairedJumps.values()] };
 }

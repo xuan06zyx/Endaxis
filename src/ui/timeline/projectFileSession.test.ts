@@ -1,12 +1,11 @@
+import { selectProjectExportScope } from '../../application/editor/projectTransfer';
 import sharp from 'sharp';
 import { effectScope } from 'vue';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createEmptyProject, createEmptyScenario } from '../../core/project/createProject';
 import {
-  deriveProjectGearSetTemplate,
-  deriveProjectGearTemplate,
+  writeProjectTemplate,
   getProjectDefinitionLibrary,
-  replaceProjectGearTemplateDefinition,
 } from '../../core/project/projectDefinitionLibrary';
 import { withProjectOperatorTemplate } from '../../test/projectOperatorTemplateFixture';
 import { createDefaultOperatorInstance } from '../../application/editor/loadoutBuildFactory';
@@ -15,14 +14,13 @@ import { createProjectGameDataRepository } from '../../data/projectGameDataRepos
 import { perlica } from '../../data/operators/perlica.generated';
 import generatedGear from '../../data/equipment/generated/suit_wisdwill01/item_equip_t1_suit_wisdwill01_hand_01.generated';
 import generatedSet from '../../data/equipment/generated-gear-sets/suit_wisdwill01.generated';
-import { parseProjectDocument, serializeProjectDocument } from '../../core/project/serialization';
+import { serializeProjectDocument } from '../../core/project/serialization';
 import { ProjectEditorSession } from '../../application/editor/projectEditorSession';
 import { compressProjectCode } from './timelineExport';
 import { embedProjectCodeInPng } from './pngProjectData';
 import {
   createProjectFileReader,
   readTimelineFile,
-  selectProjectExportScope,
   useProjectFileSession,
 } from './projectFileSession';
 // 合并写入可能把保存排到防抖窗口之后：这处断言需要主动 flush。
@@ -51,41 +49,41 @@ describe('project export scope', () => {
     expect(selectProjectExportScope(project, 'all')).toBe(project);
   });
 
-  it('exports an inherited current scenario with its frozen edit boundary', () => {
-    const project = createEmptyProject({ createdWith: 'test' });
-    const child = createEmptyScenario('scenario:2', 'Second');
-    child.inheritance = { frame: 30, sourceScenarioId: project.activeScenarioId };
-    project.scenarios.push(child);
-    project.activeScenarioId = child.id;
-
-    const exported = selectProjectExportScope(project, 'current');
-    expect(exported.scenarios.map(scenario => scenario.id)).toEqual([child.id]);
-    expect(exported.scenarios[0]?.inheritance).toEqual(child.inheritance);
-    expect(child.inheritance).toBeDefined();
-    expect(parseProjectDocument(serializeProjectDocument(exported)).ok).toBe(true);
-  });
-
   it('exports only templates used by the selected scenario, including its custom gear set', async () => {
     let project = createEmptyProject({ createdWith: 'test' });
     project = withProjectOperatorTemplate(project, 'project:operator:unused', '未使用', perlica);
-    project = deriveProjectGearSetTemplate(project, {
-      id: 'project:gearSet:1',
-      name: '自定义套装',
-      baseTemplateId: generatedSet.slug,
-      definition: generatedSet,
-    });
-    project = deriveProjectGearTemplate(project, {
-      id: 'project:gear:1',
-      name: '自定义手套',
-      baseTemplateId: generatedGear.slug,
-      definition: generatedGear,
-    });
-    project = replaceProjectGearTemplateDefinition(project, 'project:gear:1', {
-      ...getProjectDefinitionLibrary(project).gears['project:gear:1']!.definition,
-      gearSetSlug: 'project:gearSet:1',
-    });
+    project = writeProjectTemplate(
+      project,
+      { kind: 'gearSet', definition: generatedSet },
+      {
+        mode: 'derive',
+        id: 'project:gearSet:1',
+        name: '自定义套装',
+        baseTemplateId: generatedSet.slug,
+      },
+    );
+    project = writeProjectTemplate(
+      project,
+      { kind: 'gear', definition: generatedGear },
+      {
+        mode: 'derive',
+        id: 'project:gear:1',
+        name: '自定义手套',
+        baseTemplateId: generatedGear.slug,
+      },
+    );
+    project = writeProjectTemplate(
+      project,
+      {
+        kind: 'gear',
+        definition: {
+          ...getProjectDefinitionLibrary(project).gears['project:gear:1']!.definition,
+          gearSetSlug: 'project:gearSet:1',
+        },
+      },
+      { mode: 'replace', id: 'project:gear:1' },
+    );
     const second = createEmptyScenario('scenario:2', 'Second');
-    second.inheritance = { frame: 30, sourceScenarioId: project.activeScenarioId };
     second.tracks[0] = {
       id: 'track:1',
       operator: createDefaultOperatorInstance(perlica),
@@ -108,7 +106,6 @@ describe('project export scope', () => {
     expect(Object.keys(getProjectDefinitionLibrary(exported).gearSets)).toEqual([
       'project:gearSet:1',
     ]);
-    expect(exported.scenarios[0]?.inheritance).toEqual(second.inheritance);
     const repository = await createProjectGameDataRepository(exported);
     expect(
       openProject(serializeProjectDocument(exported), { gameDataRepository: repository }).ok,
@@ -183,6 +180,24 @@ it('keeps refresh protection and exposes the error when browser autosave fails',
     const event = createBeforeUnloadEvent();
     target.dispatchEvent(event);
     expect(event.defaultPrevented).toBe(true);
+  } finally {
+    scope.stop();
+  }
+});
+
+it('keeps the local autosave when browsing scenarios in a shared preview', () => {
+  vi.stubGlobal('window', new EventTarget());
+  const shared = createEmptyProject({ createdWith: 'test' });
+  shared.scenarios.push(createEmptyScenario('scenario:2', 'Second'));
+  const project = new ProjectEditorSession(shared, { access: { readOnly: true } });
+  const scope = effectScope();
+  scope.run(() => useProjectFileSession(project, { persistToBrowser: true }));
+  try {
+    expect(project.selectScenario('scenario:2')).toBe(true);
+    expect(saveBrowserProjectMock).not.toHaveBeenCalled();
+    expect(selectProjectExportScope(project.viewedProject, 'current').scenarios).toEqual([
+      shared.scenarios[1],
+    ]);
   } finally {
     scope.stop();
   }

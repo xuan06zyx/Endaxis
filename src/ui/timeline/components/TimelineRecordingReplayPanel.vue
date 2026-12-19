@@ -1,16 +1,16 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue';
-import { ClickOutside as vClickOutside } from 'element-plus';
+import { useTimelineEditorAccess } from '@/ui/timeline/timelineEditorAccess';
+import { computed, ref, watch } from 'vue';
 import TimelineContextMenuPortal from '../interaction/TimelineContextMenuPortal.vue';
 import TimelineRecordingReplayMenuGroup from '../interaction/TimelineRecordingReplayMenuGroup.vue';
-import { useInteractionSession } from '../../interaction/interactionSessionContext';
-import { usePopoverInteractionBoundary } from '../../interaction/usePopoverInteractionBoundary';
 import { useI18n } from 'vue-i18n';
 import { EaButton, EaNumberInput } from '@/design-system';
 import { MAX_BATTLE_DURATION_FRAMES } from '../../../core/project/schema';
 import type { PlaybackRow } from '../recordedKeycaps';
-import TimelineInspectorHeader from '../interaction/TimelineInspectorHeader.vue';
+import TimelinePanelHeader from './TimelinePanelHeader.vue';
 import { formatTimelineFrame } from '../timeFormatting';
+
+const { scenarioReadOnly } = useTimelineEditorAccess();
 
 const props = defineProps<{
   imported: boolean;
@@ -64,14 +64,12 @@ const visibleRows = computed(() =>
   ),
 );
 const rowMenu = ref<{ frame: number; x: number; y: number }>();
-const menuElement = ref<HTMLElement>();
 function closeMenu() {
   rowMenu.value = undefined;
 }
-usePopoverInteractionBoundary(useInteractionSession(), () => !!rowMenu.value, closeMenu);
 watch(() => [props.imported, props.offsetFrames, props.busy], closeMenu);
-async function openMenu(event: MouseEvent, press: PlaybackRow) {
-  if (!props.imported || props.busy) return;
+function openMenu(event: MouseEvent, press: PlaybackRow) {
+  if (scenarioReadOnly.value || !props.imported || props.busy) return;
   event.preventDefault();
   event.stopPropagation();
   rowMenu.value = {
@@ -79,14 +77,6 @@ async function openMenu(event: MouseEvent, press: PlaybackRow) {
     x: event.clientX,
     y: event.clientY,
   };
-  await nextTick();
-  const menu = menuElement.value;
-  if (!menu || !rowMenu.value) return;
-  rowMenu.value.x = Math.max(6, Math.min(event.clientX, window.innerWidth - menu.offsetWidth - 6));
-  rowMenu.value.y = Math.max(
-    6,
-    Math.min(event.clientY, window.innerHeight - menu.offsetHeight - 6),
-  );
 }
 function inferFromRow() {
   if (rowMenu.value) emit('infer', rowMenu.value.frame);
@@ -96,9 +86,9 @@ function inferFromRow() {
 
 <template>
   <section class="recording-panel" data-testid="recording-replay-panel">
-    <TimelineInspectorHeader>{{
+    <TimelinePanelHeader>{{
       t(imported ? 'battleInput.importedTitle' : 'battleInput.replay')
-    }}</TimelineInspectorHeader>
+    }}</TimelinePanelHeader>
 
     <div v-if="imported" class="recording-settings">
       <label for="recording-replay-offset">{{ t('battleInput.offset') }}</label>
@@ -111,7 +101,7 @@ function inferFromRow() {
         :max="MAX_BATTLE_DURATION_FRAMES"
         :model-value="offsetFrames"
         :aria-label="t('battleInput.offset')"
-        :disabled="busy"
+        :disabled="scenarioReadOnly || busy"
         @update:model-value="
           value => {
             if (value !== undefined) emit('offset', value);
@@ -120,14 +110,14 @@ function inferFromRow() {
       />
     </div>
     <EaButton
-      v-if="imported"
+      v-if="imported && !scenarioReadOnly"
       class="recording-file-action"
       size="sm"
       variant="danger"
       @click="emit('remove')"
       >{{ t('battleInput.remove') }}</EaButton
     >
-    <template v-else>
+    <template v-else-if="!scenarioReadOnly">
       <input ref="fileInput" type="file" accept=".json" hidden @change="selectFile" />
       <EaButton class="recording-file-action" size="sm" @click="fileInput?.click()">{{
         t('battleInput.import')
@@ -167,20 +157,9 @@ function inferFromRow() {
         </div>
       </div>
     </div>
-    <p v-else class="hint">{{ t('battleInput.noPresses') }}</p>
-    <TimelineContextMenuPortal>
-      <div
-        v-if="rowMenu"
-        ref="menuElement"
-        v-click-outside="closeMenu"
-        role="menu"
-        class="timeline-context-menu"
-        :style="{ left: rowMenu.x + 'px', top: rowMenu.y + 'px' }"
-        @contextmenu.prevent
-        @pointerdown.stop
-      >
-        <TimelineRecordingReplayMenuGroup @infer="inferFromRow" />
-      </div>
+    <p v-else class="press-empty">{{ t('battleInput.noPresses') }}</p>
+    <TimelineContextMenuPortal role="menu" :position="rowMenu" @close="closeMenu">
+      <TimelineRecordingReplayMenuGroup @infer="inferFromRow" />
     </TimelineContextMenuPortal>
   </section>
 </template>
@@ -192,7 +171,7 @@ function inferFromRow() {
   display: flex;
   flex-direction: column;
   gap: 12px;
-  padding: 16px;
+  padding: var(--ea-space-4);
   min-width: 0;
 }
 .recording-file-action {
@@ -235,6 +214,11 @@ function inferFromRow() {
   min-height: 0;
   overflow-y: auto;
   scrollbar-gutter: stable;
+}
+.press-empty {
+  margin: 0;
+  color: var(--ea-fg-muted);
+  font-size: 11px;
 }
 .press-row {
   width: 100%;

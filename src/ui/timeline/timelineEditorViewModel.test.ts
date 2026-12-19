@@ -1,3 +1,4 @@
+import { createTestTrack } from '../../core/project/fixtures/track';
 import { describe, expect, it } from 'vitest';
 import { skillFixture } from '../../test/skillFixture';
 import type { OperatorDefinition } from '../../core/game-data/operatorDefinition';
@@ -14,11 +15,11 @@ import {
   typhoeus,
   zhuangFangyi,
 } from '../../data/operators';
-import { placeSkillGroup } from './interaction/placeSkillGroup';
-import { projectTimelineEditor } from './timelineEditorViewModel';
+import { placeSkillGroup } from '../../application/editor/skillGroupPlacement';
+import { projectTimelineEditor, libraryPlacementFrames } from './timelineEditorViewModel';
 import { arclight } from '../../data/operators/arclight.generated';
-import { applyInitialUltimateEnergyPreset } from './interaction/timelineDocumentCommands';
-import { compileOperatorDefinitionSkills } from '../../core/compiler/compileScenarioTimeline';
+import { applyInitialUltimateEnergyPreset } from '../../application/editor/initialUltimateEnergy';
+import { compileOperatorSkills } from '../../core/compiler/compileScenarioTimeline';
 import { ActionGraphDefinitionRepository } from '../../core/compiler/actionGraphDefinitionRepository';
 import { compileScenarioResources } from '../../core/compiler/compileScenarioResources';
 
@@ -49,14 +50,13 @@ it.each([0, 5])(
       'full',
       view.tracks.map(track => track.maxUltimateEnergy),
     );
-    const compiled = compileOperatorDefinitionSkills(
-      'owner',
+    const compiled = compileOperatorSkills({
+      operatorId: 'owner',
       build,
-      arclight,
-      {},
-      undefined,
-      new ActionGraphDefinitionRepository(),
-    );
+      operator: arclight,
+      commonAbilityEntityDefinitions: {},
+      programs: new ActionGraphDefinitionRepository(),
+    }).definitionSkillPrograms;
     const maximum = compiled.find(
       skill => skill.skillType === 'ultimate' && skill.costs.length > 0,
     )!.costs[0]!.value;
@@ -85,22 +85,9 @@ it.each([0, 5])(
 describe('projectTimelineEditor', () => {
   it('图干员在时间轴上提供技能库、时长及模拟前命中预览', () => {
     const scenario = createEmptyScenario('graph-preview', 'Graph preview');
-    scenario.tracks[0] = {
-      id: 'graph-track',
-      operator: {
-        operatorSlug: perlica.slug,
-        level: 90,
-        promoted: true,
-        potential: 5,
-        trustLevel: 4,
-        skillLevels: { basicAttack: 12, battleSkill: 12, comboSkill: 12, ultimate: 12 },
-        talentStates: {},
-      },
-      weapon: null,
-      gears: { armor: null, gloves: null, accessory1: null, accessory2: null },
-      initialState: { ultimateEnergy: 0 },
-      skillCasts: [],
-    };
+    scenario.tracks[0] = createTestTrack('graph-track', perlica.slug, {
+      operator: { potential: 5 },
+    });
     const placed = placeSkillGroup({
       scenario,
       trackIndex: 0,
@@ -115,22 +102,49 @@ describe('projectTimelineEditor', () => {
     expect(view.tracks[0]!.maxUltimateEnergy).toBeGreaterThan(0);
   });
 
+  it('同一轨道的重复技能共用定义预览，命中按技能块区分，自定义动作独立解析', () => {
+    const key = 'chr_0031_mifu_normalskill_1';
+    const base = mifu.skills.find(skill => skill.key === key)!;
+    let visits = 0;
+    const skill = {
+      ...base,
+      get scheduledSequences() {
+        visits++;
+        return base.scheduledSequences;
+      },
+    };
+    const operator = {
+      ...mifu,
+      skills: mifu.skills.map(current => (current === base ? skill : current)),
+    };
+    const scenario = createEmptyScenario('repeated', '重复释放');
+    const source = { kind: 'operatorSkill', skillGroupKey: 'battleSkill', skillKey: key } as const;
+    const customDefinition = { ...base, scheduledSequences: [] };
+    scenario.tracks[0] = createTestTrack('mifu', mifu.slug, {
+      skillCasts: [
+        { id: 'first', source, placement: { startFrame: 1 } },
+        { id: 'second', source, placement: { startFrame: 60 } },
+        { id: 'custom', source, placement: { startFrame: 120 }, customDefinition },
+      ],
+    });
+    const project = () =>
+      projectTimelineEditor(scenario, { getOperator: () => operator }).tracks[0]!.skillCasts;
+    const [first, second, custom] = project();
+    expect(visits).toBe(1);
+    expect(first?.resolved?.definition).toBe(skill);
+    expect(first!.hitMarkers).toHaveLength(1);
+    expect(second!.hitMarkers[0]!.stepKey).toBe(first!.hitMarkers[0]!.stepKey);
+    expect(second!.hitMarkers[0]!.hitId).not.toBe(first!.hitMarkers[0]!.hitId);
+    expect(custom?.resolved?.definition).toBe(customDefinition);
+    expect(custom!.hitMarkers).toHaveLength(0);
+    project();
+    expect(visits).toBe(2);
+  });
+
   it('keeps a cast in place and reports a local issue after its template skill key is edited', () => {
     const scenario = createEmptyScenario('scenario:template-edit', 'Template edit');
-    scenario.tracks[0] = {
-      id: 'track:template-edit',
-      operator: {
-        operatorSlug: 'edited-operator',
-        level: 90,
-        promoted: true,
-        potential: 0,
-        trustLevel: 100,
-        skillLevels: { battleSkill: 1 },
-        talentStates: {},
-      },
-      weapon: null,
-      gears: { armor: null, gloves: null, accessory1: null, accessory2: null },
-      initialState: { ultimateEnergy: 0 },
+    scenario.tracks[0] = createTestTrack('track:template-edit', 'edited-operator', {
+      operator: { trustLevel: 100, skillLevels: { battleSkill: 1 } },
       skillCasts: [
         {
           id: 'cast:kept',
@@ -138,7 +152,7 @@ describe('projectTimelineEditor', () => {
           placement: { startFrame: 45 },
         },
       ],
-    };
+    });
     const edited = {
       ...perlica,
       slug: 'edited-operator',
@@ -171,27 +185,16 @@ describe('projectTimelineEditor', () => {
   it('projects a definition-backed operator track without leaking mutable definitions', () => {
     const scenario = createEmptyScenario('scenario:1', '佩丽卡样板');
 
-    scenario.tracks[0] = {
-      id: 'track:0',
+    scenario.tracks[0] = createTestTrack('track:0', 'perlica', {
       operator: {
-        operatorSlug: 'perlica',
-        level: 90,
-        promoted: true,
-        potential: 0,
-        trustLevel: 4,
         skillLevels: {
           basicAttack: 12,
           battleSkill: 11,
           comboSkill: 10,
           ultimate: 9,
         },
-        talentStates: {},
       },
-      weapon: null,
-      gears: { armor: null, gloves: null, accessory1: null, accessory2: null },
-      initialState: { ultimateEnergy: 0 },
-      skillCasts: [],
-    };
+    });
     const placed = placeSkillGroup({
       scenario,
       trackIndex: 0,
@@ -237,22 +240,9 @@ describe('projectTimelineEditor', () => {
 
   it('projects enhanced basic attacks as the same player operation without a library level', () => {
     const scenario = createEmptyScenario('scenario:laevatain-variant', '莱万汀强化普攻');
-    scenario.tracks[0] = {
-      id: 'track:laevatain',
-      operator: {
-        operatorSlug: laevatain.slug,
-        level: 90,
-        promoted: true,
-        potential: 0,
-        trustLevel: 4,
-        skillLevels: { basicAttack: 3, battleSkill: 4, comboSkill: 5, ultimate: 11 },
-        talentStates: {},
-      },
-      weapon: null,
-      gears: { armor: null, gloves: null, accessory1: null, accessory2: null },
-      initialState: { ultimateEnergy: 0 },
-      skillCasts: [],
-    };
+    scenario.tracks[0] = createTestTrack('track:laevatain', laevatain.slug, {
+      operator: { skillLevels: { basicAttack: 3, battleSkill: 4, comboSkill: 5, ultimate: 11 } },
+    });
 
     const projected = projectTimelineEditor(scenario, {
       getOperator: slug => (slug === laevatain.slug ? laevatain : null),
@@ -279,33 +269,18 @@ describe('projectTimelineEditor', () => {
     ]);
     expect(battleEntries[1]).toMatchObject({
       skillGroupKey: 'enhancedBattleSkill',
-      groupPlacementSkillKeys: ['chr_0016_laevat_normal_skill_during_ult'],
+      skills: [expect.objectContaining({ skillKey: 'chr_0016_laevat_normal_skill_during_ult' })],
     });
   });
 
   it('projects only the explicitly placed Mifu battle-skill form hits', () => {
     const scenario = createEmptyScenario('scenario:mifu-hit-markers', '弭弗三段战技命中投影');
-    scenario.tracks[0] = {
-      id: 'track:mifu',
-      operator: {
-        operatorSlug: mifu.slug,
-        level: 90,
-        promoted: true,
-        potential: 0,
-        trustLevel: 4,
-        skillLevels: { basicAttack: 12, battleSkill: 12, comboSkill: 12, ultimate: 12 },
-        talentStates: {},
-      },
-      weapon: null,
-      gears: { armor: null, gloves: null, accessory1: null, accessory2: null },
-      initialState: { ultimateEnergy: 0 },
-      skillCasts: [],
-    };
+    scenario.tracks[0] = createTestTrack('track:mifu', mifu.slug);
     const battleEntries = projectTimelineEditor(scenario, {
       getOperator: slug => (slug === mifu.slug ? mifu : null),
     }).tracks[0]!.skillLibrary.filter(entry => entry.operationType === 'battleSkill');
     expect(battleEntries).toHaveLength(1);
-    expect(battleEntries[0]?.groupPlacementSkillKeys).toEqual([
+    expect(battleEntries[0]?.skills.map(skill => skill.skillKey)).toEqual([
       'chr_0031_mifu_normalskill_1',
       'chr_0031_mifu_normalskill_2',
       'chr_0031_mifu_normalskill_3',
@@ -351,22 +326,9 @@ describe('projectTimelineEditor', () => {
 
   it('keeps a routed combo execution displayed as the battle-skill player operation', () => {
     const scenario = createEmptyScenario('scenario:camille-routed-card', '卡米拉强化战技卡片');
-    scenario.tracks[0] = {
-      id: 'track:camille',
-      operator: {
-        operatorSlug: camille.slug,
-        level: 90,
-        promoted: true,
-        potential: 0,
-        trustLevel: 4,
-        skillLevels: { basicAttack: 3, battleSkill: 4, comboSkill: 5, ultimate: 6 },
-        talentStates: {},
-      },
-      weapon: null,
-      gears: { armor: null, gloves: null, accessory1: null, accessory2: null },
-      initialState: { ultimateEnergy: 0 },
-      skillCasts: [],
-    };
+    scenario.tracks[0] = createTestTrack('track:camille', camille.slug, {
+      operator: { skillLevels: { basicAttack: 3, battleSkill: 4, comboSkill: 5, ultimate: 6 } },
+    });
     const placed = placeSkillGroup({
       scenario,
       trackIndex: 0,
@@ -386,7 +348,7 @@ describe('projectTimelineEditor', () => {
     expect(battleEntries[1]).toMatchObject({
       skillGroupKey: 'replacementBattleSkill',
       operationType: 'battleSkill',
-      groupPlacementSkillKeys: ['chr_0033_camille_normal_skill_2'],
+      skills: [expect.objectContaining({ skillKey: 'chr_0033_camille_normal_skill_2' })],
     });
     expect(track.skillCasts[0]?.operationType).toBe('battleSkill');
   });
@@ -394,22 +356,7 @@ describe('projectTimelineEditor', () => {
   it('uses explicit library semantics instead of treating every replacement as enhanced', () => {
     const project = (operator: OperatorDefinition) => {
       const scenario = createEmptyScenario(`scenario:${operator.slug}`, operator.slug);
-      scenario.tracks[0] = {
-        id: `track:${operator.slug}`,
-        operator: {
-          operatorSlug: operator.slug,
-          level: 90,
-          promoted: true,
-          potential: 0,
-          trustLevel: 4,
-          skillLevels: { basicAttack: 12, battleSkill: 12, comboSkill: 12, ultimate: 12 },
-          talentStates: {},
-        },
-        weapon: null,
-        gears: { armor: null, gloves: null, accessory1: null, accessory2: null },
-        initialState: { ultimateEnergy: 0 },
-        skillCasts: [],
-      };
+      scenario.tracks[0] = createTestTrack(`track:${operator.slug}`, operator.slug);
       return projectTimelineEditor(scenario, {
         getOperator: slug => (slug === operator.slug ? operator : null),
       }).tracks[0]!.skillLibrary;
@@ -433,9 +380,9 @@ describe('projectTimelineEditor', () => {
 
     expect(project(arcane).find(entry => entry.skillGroupKey === 'ultimate')).toMatchObject({
       operationType: 'ultimate',
-      groupPlacementSkillKeys: [
-        'chr_0032_lizhiyan_ultimate_skill',
-        'chr_0032_lizhiyan_ultimate_skill2',
+      skills: [
+        expect.objectContaining({ skillKey: 'chr_0032_lizhiyan_ultimate_skill' }),
+        expect.objectContaining({ skillKey: 'chr_0032_lizhiyan_ultimate_skill2' }),
       ],
     });
     expect(project(liino).find(entry => entry.skillGroupKey === 'stanceTermination')).toMatchObject(
@@ -445,16 +392,22 @@ describe('projectTimelineEditor', () => {
     );
     expect(project(liino).filter(entry => entry.operationType === 'battleSkill')).toEqual([
       expect.objectContaining({
-        groupPlacementSkillKeys: ['chr_0035_liino_normal_skill'],
-        skills: [expect.objectContaining({ timelineBlockFrames: 50 })],
+        skills: [
+          expect.objectContaining({
+            skillKey: 'chr_0035_liino_normal_skill',
+            timelineBlockFrames: 50,
+          }),
+        ],
       }),
       expect.objectContaining({
         skillGroupKey: 'stanceTermination',
-        groupPlacementSkillKeys: ['chr_0035_liino_normal_skill_end'],
+        skills: [expect.objectContaining({ skillKey: 'chr_0035_liino_normal_skill_end' })],
       }),
     ]);
     expect(project(camille).filter(entry => entry.skillGroupKey === 'comboSkill')).toEqual([
-      expect.objectContaining({ groupPlacementSkillKeys: ['chr_0033_camille_combo_skill'] }),
+      expect.objectContaining({
+        skills: [expect.objectContaining({ skillKey: 'chr_0033_camille_combo_skill' })],
+      }),
     ]);
     expect(
       project(typhoeus).find(entry => entry.skillGroupKey === 'floatingComboSkill'),
@@ -464,19 +417,29 @@ describe('projectTimelineEditor', () => {
       skills: [expect.objectContaining({ timelineBlockFrames: 57 })],
     });
     expect(project(camille).filter(entry => entry.operationType === 'battleSkill')).toEqual([
-      expect.objectContaining({ groupPlacementSkillKeys: ['chr_0033_camille_normal_skill'] }),
+      expect.objectContaining({
+        skills: [expect.objectContaining({ skillKey: 'chr_0033_camille_normal_skill' })],
+      }),
       expect.objectContaining({
         skillGroupKey: 'replacementBattleSkill',
-        groupPlacementSkillKeys: ['chr_0033_camille_normal_skill_2'],
+        skills: [expect.objectContaining({ skillKey: 'chr_0033_camille_normal_skill_2' })],
         operationType: 'battleSkill',
       }),
     ]);
-    expect(project(rossi).filter(entry => entry.skillGroupKey === 'comboSkill')).toEqual([
+    const combos = project(rossi).filter(entry => entry.skillGroupKey === 'comboSkill');
+    expect(libraryPlacementFrames(combos[0]!)).toBe(128);
+    expect(libraryPlacementFrames(combos[0]!, 'chr_0028_wulfa_combo_3_skill')).toBe(61);
+    expect(combos).toEqual([
       expect.objectContaining({
-        groupPlacementSkillKeys: ['chr_0028_wulfa_combo_2_skill', 'chr_0028_wulfa_combo_3_skill'],
         skills: [
-          expect.objectContaining({ timelineBlockFrames: 66 }),
-          expect.objectContaining({ timelineBlockFrames: 60 }),
+          expect.objectContaining({
+            skillKey: 'chr_0028_wulfa_combo_2_skill',
+            timelineBlockFrames: 66,
+          }),
+          expect.objectContaining({
+            skillKey: 'chr_0028_wulfa_combo_3_skill',
+            timelineBlockFrames: 60,
+          }),
         ],
       }),
     ]);
@@ -484,22 +447,9 @@ describe('projectTimelineEditor', () => {
 
   it('keeps project template identity separate from inherited operator assets', () => {
     const scenario = createEmptyScenario('scenario:custom-assets', '自定义资源');
-    scenario.tracks[0] = {
-      id: 'track:custom-assets',
-      operator: {
-        operatorSlug: 'project:operator:1',
-        level: 90,
-        promoted: true,
-        potential: 0,
-        trustLevel: 100,
-        skillLevels: {},
-        talentStates: {},
-      },
-      weapon: null,
-      gears: { armor: null, gloves: null, accessory1: null, accessory2: null },
-      initialState: { ultimateEnergy: 0 },
-      skillCasts: [],
-    };
+    scenario.tracks[0] = createTestTrack('track:custom-assets', 'project:operator:1', {
+      operator: { trustLevel: 100, skillLevels: {} },
+    });
     const customOperator = {
       ...perlica,
       slug: 'project:operator:1',
@@ -518,22 +468,7 @@ describe('projectTimelineEditor', () => {
 
   it('reports missing operator definitions instead of inventing definition defaults', () => {
     const scenario = createEmptyScenario('scenario:1', '损坏引用');
-    scenario.tracks[0] = {
-      id: 'track:0',
-      operator: {
-        operatorSlug: 'missing',
-        level: 90,
-        promoted: true,
-        potential: 0,
-        trustLevel: 4,
-        skillLevels: {},
-        talentStates: {},
-      },
-      weapon: null,
-      gears: { armor: null, gloves: null, accessory1: null, accessory2: null },
-      initialState: { ultimateEnergy: 0 },
-      skillCasts: [],
-    };
+    scenario.tracks[0] = createTestTrack('track:0', 'missing', { operator: { skillLevels: {} } });
 
     const viewModel = projectTimelineEditor(scenario, { getOperator: () => null });
 

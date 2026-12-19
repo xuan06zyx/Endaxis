@@ -6,7 +6,7 @@ import type {
 } from '../../../../packages/game-data-contract/src/actionGraph';
 import type { CompiledSkillProgram, ResolvedActionSequence } from '../../compiler/combatProgram';
 import { createActionGraphCompilation } from '../../compiler/compileActionGraph';
-import type { CombatOperatorProgram } from './combatRuntimeAssembly';
+import type { CombatOperatorProgram } from './combatRuntimeProgram';
 import { inspectStandardPlayerDamageCompatibility } from './standardPlayerDamageCompatibility';
 
 const compileGraphEntry = (
@@ -236,7 +236,12 @@ describe('standardPlayerDamageCompatibility', () => {
             sequence: chainEntry('compat-knockdown-unrelated', [
               {
                 kind: 'dealDamage',
-                parameters: { damageType: 'lifeDrain', attackScale: 1, tags: [] },
+                parameters: {
+                  damageType: 'lifeDrain',
+                  attackScale: 1,
+                  takeAttackSnapshot: true,
+                  tags: [],
+                },
               },
             ]),
           },
@@ -258,7 +263,12 @@ describe('standardPlayerDamageCompatibility', () => {
             sequence: chainEntry('compat-knockdown-buff-root', [
               {
                 kind: 'dealDamage',
-                parameters: { damageType: 'lifeDrain', attackScale: 1, tags: [] },
+                parameters: {
+                  damageType: 'lifeDrain',
+                  attackScale: 1,
+                  takeAttackSnapshot: true,
+                  tags: [],
+                },
               },
             ]),
           },
@@ -301,7 +311,12 @@ describe('standardPlayerDamageCompatibility', () => {
             'once-body': {
               action: {
                 kind: 'dealDamage',
-                parameters: { damageType: 'lifeDrain', attackScale: 1, tags: [] },
+                parameters: {
+                  damageType: 'lifeDrain',
+                  attackScale: 1,
+                  takeAttackSnapshot: true,
+                  tags: [],
+                },
               },
               next: null,
             },
@@ -472,6 +487,32 @@ describe('standardPlayerDamageCompatibility', () => {
     ).toEqual([]);
   });
 
+  it('换槽候选共用施放 ID 时只检查本次输入对应的技能', () => {
+    const safe = program(chainEntry('compat-safe', []));
+    const variant = {
+      ...program(
+        chainEntry('compat-variant', [
+          { kind: 'applyElementalInfliction', parameters: { element: 'heat', isExtra: false } },
+        ]),
+      ),
+      skillId: 'variant',
+    };
+    const inspect = (skillId: string) =>
+      inspectStandardPlayerDamageCompatibility({
+        operators: [
+          {
+            operatorId: 'operator:1',
+            skills: [safe, variant],
+            skillCasts: [safe, variant].map(program => ({ castId: 'same', program })),
+          },
+        ],
+        inputs: [{ frame: 0, operatorId: 'operator:1', skillId, castId: 'same' }],
+        endFrame: 10,
+      }).map(issue => issue.code);
+    expect(inspect(safe.skillId)).toEqual([]);
+    expect(inspect(variant.skillId)).toEqual(['unsupported-step']);
+  });
+
   it('checks each submitted cast program independently from the fixed definition and other casts', () => {
     const unsupported = program(
       chainEntry('compat-cast-unsupported', [
@@ -552,6 +593,59 @@ describe('standardPlayerDamageCompatibility', () => {
         endFrame: 10,
       }),
     ).toEqual([]);
+  });
+
+  it('沿标签监听和锁血后续检查真实动作，允许标准环境支持的生命流失', () => {
+    const sequence = compileGraphEntry('tag-health', 'listen', {
+      listen: {
+        action: {
+          kind: 'listenForTagQuery',
+          parameters: {
+            tags: ['SelectCategory/Unmarkable'],
+            tagQueryType: 'hasAny',
+            executeOnMatch: true,
+            sequence: { $sequence: 'floor' },
+          },
+        },
+        next: null,
+      },
+      floor: {
+        action: {
+          kind: 'setHealthFloor',
+          parameters: {
+            target: 'actionOwner',
+            mode: 'maxHealthRatio',
+            value: { kind: 'constant', value: 0.1 },
+          },
+          afterSet: { $sequence: 'inflict' },
+        },
+        next: 'drain',
+      },
+      inflict: {
+        action: {
+          kind: 'applyElementalInfliction',
+          parameters: { element: 'heat', isExtra: false },
+        },
+        next: null,
+      },
+      drain: {
+        action: {
+          kind: 'dealDamage',
+          parameters: { damageType: 'lifeDrain', attackScale: 1, tags: [] },
+        },
+        next: null,
+      },
+    });
+    const entry = operator(sequence, 0, true);
+    expect(inspectStandardPlayerDamageCompatibility(compatibilityInput(entry))).toEqual([
+      expect.objectContaining({
+        path: expect.stringContaining('afterSet'),
+        detail: expect.stringContaining('infliction document'),
+      }),
+    ]);
+    expect(inspectStandardPlayerDamageCompatibility(compatibilityInput(entry, 100, true))).toEqual(
+      [],
+    );
   });
 
   it('reports every unsupported damage field and resource combination', () => {

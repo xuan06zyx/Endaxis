@@ -4,11 +4,8 @@ import {
   layoutBuffTimelineSegments,
   mergeOverlappingBuffTimelineSegments,
 } from '../../../core/projection/buffTimelineViz';
-import {
-  isEnemyTimelineBuffVisible,
-  layoutEnemyStatusRows,
-  layoutEnemyOverviewStatuses,
-} from './enemyStatusRows';
+import { isEnemyTimelineBuffVisible } from '../../../core/projection/enemyStatusVisibility';
+import { layoutEnemyStatusRows, layoutEnemyOverviewStatuses } from './enemyStatusRows';
 
 const attachmentIds = new Set(['electric', 'heat']);
 function buff(buffId: string, extras: Partial<BuffTimelineSegment> = {}): BuffTimelineSegment {
@@ -229,7 +226,8 @@ describe('enemy status presentation rows', () => {
     expect(result.lanes.get(fracture)).toBe(0);
     expect(result.hiddenIcons.has(guard)).toBe(true);
     expect(result.hiddenIcons.has(fracture)).toBe(false);
-    expect([...result.iconSlots.values()]).toEqual([0, 0]);
+    const reversed = layoutEnemyStatusRows([fracture, guard], [], attachmentIds);
+    expect([...reversed.hiddenIcons]).toEqual([guard]);
   });
 
   it('packs concurrent anomalies separately, reuses ended lanes, and places ordinary states after them', () => {

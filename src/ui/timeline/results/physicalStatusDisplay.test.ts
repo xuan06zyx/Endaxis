@@ -1,8 +1,10 @@
 import { expect, it, vi } from 'vitest';
 import type { CombatReceiptEntry } from '../../../core/combat/receipt/combatReceipt';
-import { isPhysicalStatusRowBuff, projectPhysicalStatusDisplay } from './physicalStatusDisplay';
+import { isPhysicalStatusRowBuff } from '../../../core/projection/enemyStatusVisibility';
+import { projectPhysicalStatusDisplay } from './physicalStatusDisplay';
 import { layoutEnemyStatusRows } from './enemyStatusRows';
-import { layoutEnemyDamageHits } from './enemyDamageHitLayout';
+import { projectTimelineEffects } from '../../../core/projection/enemyEffectViz';
+import { layoutEnemyEffects } from './enemyDamageHitLayout';
 
 const guardId = 'buff_physical_no_guard';
 
@@ -15,7 +17,7 @@ it('子目录部署保留物理异常资源引用，仅在显示时解析 URL', 
     const [display] = project(
       [applied(1, 40, 'buff_physical_crushed', 1, 1, { physicalInflictionType: 'crush' })],
       100,
-      { enemySuperArmor: 0 },
+      () => 0,
     );
     expect(display?.icon).toBe('endaxis:icons/icon_term_ba_crush');
     expect(resolveImage(display?.icon)).toBe('/Endaxis/icons/icon_term_ba_crush.webp');
@@ -106,7 +108,7 @@ it.each(['airborne', 'knockDown', 'crush', 'fracture'])(
     const [display] = projectPhysicalStatusDisplay(
       [applied(1, 10, guardId, 1, 1, { physicalInflictionType })],
       100,
-      { enemySuperArmor: 0 },
+      () => 0,
     );
     expect(display).toMatchObject({
       buffId: guardId,
@@ -134,7 +136,7 @@ it('shows the consumed guard count on a crush marker and does not draw a crush d
       { sourceId: 'operator' },
     ),
   ];
-  const [display] = projectPhysicalStatusDisplay(entries, 100, { enemySuperArmor: 0 });
+  const [display] = projectPhysicalStatusDisplay(entries, 100, () => 0);
   expect(display).toMatchObject({
     buffId: 'buff_physical_crushed',
     layers: 2,
@@ -163,7 +165,7 @@ it('shows the consumed guard count and real debuff duration for fracture', () =>
       reason: 'lifetime',
     }),
   ];
-  const [display] = projectPhysicalStatusDisplay(entries, 100, { enemySuperArmor: 0 });
+  const [display] = projectPhysicalStatusDisplay(entries, 100, () => 0);
   expect(display).toMatchObject({
     buffId: 'buff_physical_do_fracture',
     layers: 2,
@@ -193,7 +195,7 @@ it('uses the updated guard count and real control duration for airborne', () => 
       reason: 'lifetime',
     }),
   ];
-  const [display] = projectPhysicalStatusDisplay(entries, 100, { enemySuperArmor: 0 });
+  const [display] = projectPhysicalStatusDisplay(entries, 100, () => 0);
   expect(display).toMatchObject({
     buffId: 'buff_physical_airborne',
     layers: 2,
@@ -216,9 +218,10 @@ it('uses the updated guard count and real control duration for airborne', () => 
       value: 120,
     },
   };
-  expect(layoutEnemyDamageHits([hit], [display!], [], new Set())).toEqual([
-    { group: [hit], row: 0, standalone: false },
-  ]);
+  const effects = projectTimelineEffects([...entries, hit], 100, { physicalStatuses: [display!] });
+  expect(
+    layoutEnemyEffects(effects.enemies.get(undefined)!, [display!], new Set()).damageHits,
+  ).toEqual([{ group: [hit], row: 0, standalone: false }]);
 });
 
 it.each([
@@ -235,20 +238,18 @@ it.each([
       applied(4, 21, guardId, 1, 1, {}, { targetId: 'other-enemy' }),
       receipt(5, 110, 'BuffFinished', buffId, 2, { layers: 1, reason: 'lifetime' }),
     ];
-    const [display] = projectPhysicalStatusDisplay(entries, 120, { enemySuperArmor: 0 });
+    const [display] = projectPhysicalStatusDisplay(entries, 120, () => 0);
     expect(display).toMatchObject({ buffId, layers: 4, startFrame: 20 });
 
     const laterOnly = [entries[0]!, entries[1]!, applied(3, 21, guardId, 1, 4)];
-    expect(projectPhysicalStatusDisplay(laterOnly, 120, { enemySuperArmor: 0 })[0]!.layers).toBe(3);
+    expect(projectPhysicalStatusDisplay(laterOnly, 120, () => 0)[0]!.layers).toBe(3);
 
     const otherTargetOnly = [
       entries[0]!,
       entries[1]!,
       applied(3, 20, guardId, 1, 4, {}, { targetId: 'other-enemy' }),
     ];
-    expect(
-      projectPhysicalStatusDisplay(otherTargetOnly, 120, { enemySuperArmor: 0 })[0]!.layers,
-    ).toBe(3);
+    expect(projectPhysicalStatusDisplay(otherTargetOnly, 120, () => 0)[0]!.layers).toBe(3);
   },
 );
 
@@ -260,7 +261,7 @@ it('keeps a consumed crush count when guard is re-added after it in the same fra
     applied(4, 20, 'buff_physical_crushed', 2, 1, { physicalInflictionType: 'crush' }),
     applied(5, 20, guardId, 3, 1),
   ];
-  const [display] = projectPhysicalStatusDisplay(entries, 100, { enemySuperArmor: 0 });
+  const [display] = projectPhysicalStatusDisplay(entries, 100, () => 0);
   expect(display).toMatchObject({ buffId: 'buff_physical_crushed', layers: 4 });
 });
 
@@ -271,7 +272,7 @@ it('does not use an earlier same-frame guard peak after those stacks are consume
     applied(3, 20, guardId, 2, 1),
     applied(4, 20, 'buff_physical_airborne', 3, 1, { physicalInflictionType: 'airborne' }),
   ];
-  const display = projectPhysicalStatusDisplay(entries, 100, { enemySuperArmor: 0 }).find(
+  const display = projectPhysicalStatusDisplay(entries, 100, () => 0).find(
     segment => segment.buffId === 'buff_physical_airborne',
   );
   expect(display?.layers).toBe(1);
@@ -298,13 +299,81 @@ it.each([
       receipt(4, 110, 'BuffFinished', buffId, 2, { layers: 1, reason: 'lifetime' }),
     ];
 
-    const [controllable] = projectPhysicalStatusDisplay(entries, 120, { enemySuperArmor: 20 });
-    const [armored] = projectPhysicalStatusDisplay(entries, 120, { enemySuperArmor: 30 });
+    const both = [
+      ...entries,
+      ...entries.map(entry => ({
+        ...entry,
+        targetId: 'armored',
+        sequence: entry.sequence + entries.length,
+      })),
+    ];
+    const [controllable, armored] = projectPhysicalStatusDisplay(both, 120, id =>
+      id === 'armored' ? 30 : 20,
+    );
 
     expect(controllable).toMatchObject({ buffId, startFrame: 20, durationEndFrame: 110 });
     expect(armored).toMatchObject({ buffId, startFrame: 20, durationEndFrame: 20 });
   },
 );
+
+it('同名敌人同帧受击时按实例分别取破防层数和霸体，切换轨道顺序不影响详情', () => {
+  const enemies = [
+    { id: 'enemy:a', name: '蚀影噪雷', armor: 29 },
+    { id: 'enemy:b', name: '蚀影噪雷', armor: 30 },
+  ];
+  const entries = enemies.flatMap(({ id: targetId }, i) => [
+    applied(1 + i, 0, guardId, 1, 1 + i, {}, { targetId }),
+    applied(
+      3 + i,
+      20,
+      'buff_physical_airborne',
+      2,
+      1,
+      { physicalInflictionType: 'airborne' },
+      { targetId },
+    ),
+    receipt(
+      5 + i,
+      20,
+      'BuffStackChanged',
+      guardId,
+      1,
+      { layers: 3 + i, delta: 2 },
+      {
+        targetId,
+        producedBy: { kind: 'buff', ownerId: targetId, instanceId: 2 },
+      },
+    ),
+    receipt(
+      7 + i,
+      60,
+      'BuffFinished',
+      'buff_physical_airborne',
+      2,
+      { reason: 'lifetime' },
+      { targetId },
+    ),
+  ]);
+  for (const order of [enemies, [...enemies].reverse()]) {
+    const armor = new Map(order.map(enemy => [enemy.id, enemy.armor]));
+    const display = projectPhysicalStatusDisplay(entries, 100, id => armor.get(id));
+    const byTarget = (id: string) => display.filter(segment => segment.targetId === id);
+    expect(byTarget('enemy:a')).toMatchObject([{ layers: 3, durationEndFrame: 60 }]);
+    expect(byTarget('enemy:b')).toMatchObject([{ layers: 4, durationEndFrame: 20 }]);
+    for (const enemy of enemies) {
+      const detail = projectPhysicalStatusDisplay(entries, 100, () => enemy.armor);
+      expect(byTarget(enemy.id)).toEqual(detail.filter(segment => segment.targetId === enemy.id));
+      expect(byTarget(enemy.id)[0]!.windows.every(segment => segment.targetId === enemy.id)).toBe(
+        true,
+      );
+    }
+  }
+  expect(
+    projectPhysicalStatusDisplay(entries, 100, id => (id === 'enemy:a' ? 29 : undefined)).map(
+      segment => segment.targetId,
+    ),
+  ).toEqual(['enemy:a']);
+});
 
 it('keeps physical markers on one row and selects the Main priority at the same frame', () => {
   const entries = [
@@ -314,7 +383,7 @@ it('keeps physical markers on one row and selects the Main priority at the same 
       physicalInflictionType: 'fracture',
     }),
   ];
-  const displays = projectPhysicalStatusDisplay(entries, 100, { enemySuperArmor: 0 });
+  const displays = projectPhysicalStatusDisplay(entries, 100, () => 0);
   const rows = layoutEnemyStatusRows(displays, [], new Set());
   expect([...rows.lanes.values()]).toEqual([0, 0, 0]);
   expect([...rows.hiddenIcons].map(display => display.buffId)).toEqual([
@@ -367,33 +436,52 @@ it.each([
       },
     );
     entries.push(damage);
-    const displays = projectPhysicalStatusDisplay(entries, 100, { enemySuperArmor: 0 });
+    const displays = projectPhysicalStatusDisplay(entries, 100, () => 0);
     const physical = displays.find(display => display.startFrame === 40)!;
     expect(physical).toBeDefined();
     expect(physical.icon).toBe('endaxis:icons/icon_term_ba_' + type);
-    const positions = layoutEnemyDamageHits(entries, displays, [], new Set());
+    const effects = projectTimelineEffects(entries, 100, { physicalStatuses: displays });
+    const positions = layoutEnemyEffects(
+      effects.enemies.get(undefined)!,
+      displays,
+      new Set(),
+    ).damageHits;
     expect(positions).toHaveLength(1);
     expect(positions[0]).toMatchObject({ row: 0, standalone: false });
     expect(positions[0]!.group).toEqual([damage]);
   },
 );
 
-it('shows guard directly reapplied by a skill without a physical infliction type', () => {
+it('物理异常附带的破防先写入回执时仍只显示一次异常', () => {
   const entries = [
-    applied(1, 10, guardId, 37, 3),
     applied(
-      2,
+      1,
       20,
       guardId,
-      37,
-      4,
+      1,
+      2,
       {},
-      {
-        producedBy: { kind: 'action', ownerId: 'operator', actionId: 'cast:enhanced' },
-      },
+      { producedBy: { kind: 'buff', ownerId: 'enemy', instanceId: 2 } },
     ),
+    applied(2, 20, 'buff_physical_airborne', 2, 1, { physicalInflictionType: 'airborne' }),
   ];
-  expect(projectPhysicalStatusDisplay(entries, 100, { enemySuperArmor: 0 })).toEqual([
-    expect.objectContaining({ buffId: guardId, startFrame: 20, durationEndFrame: 20, layers: 4 }),
-  ]);
+  const segments = projectPhysicalStatusDisplay(entries, 100, () => 0);
+  expect(segments).toMatchObject([{ buffId: 'buff_physical_airborne', layers: 2 }]);
 });
+
+it.each([
+  { kind: 'action', ownerId: 'operator', actionId: 'cast:enhanced' },
+  { kind: 'abilityEntity', instanceId: 2 },
+  { kind: 'buff', ownerId: 'enemy', instanceId: 2 },
+] as const)(
+  'shows guard directly reapplied by $kind without a physical infliction type',
+  producer => {
+    const entries = [
+      applied(1, 10, guardId, 37, 3),
+      applied(2, 20, guardId, 37, 4, {}, { producedBy: producer }),
+    ];
+    expect(projectPhysicalStatusDisplay(entries, 100, () => 0)).toEqual([
+      expect.objectContaining({ buffId: guardId, startFrame: 20, durationEndFrame: 20, layers: 4 }),
+    ]);
+  },
+);

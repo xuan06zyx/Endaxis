@@ -5,7 +5,7 @@
 import type { CombatReceiptSink } from '../receipt/combatReceipt';
 import { COMBAT_FRAME_INTERVAL, type CombatClock } from '../time/combatClock';
 import type { CombatResources } from './combatResources';
-import type { FrameRuntime } from '../runtime/combatSimulation';
+import type { FrameRuntime } from '../runtime/combatFramePipeline';
 
 /** 每帧推进一次战斗内共享技力自然恢复。 */
 export class CombatResourceRuntime implements FrameRuntime {
@@ -31,12 +31,7 @@ export class CombatResourceRuntime implements FrameRuntime {
       event: 'SpChanged',
       data: {
         recipient: 'team',
-        baseValue: change.baseValue,
-        requestedValue: change.requestedValue,
-        actualValue: change.actualValue,
-        previousValue: change.previousValue,
-        currentValue: change.currentValue,
-        gainKind: change.gainKind,
+        ...change,
         // 每帧的自动回复；曲线展示时不再单独标点。
         source: 'autoRecovery',
       },

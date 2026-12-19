@@ -10,13 +10,27 @@
 
 ## 执行入口与分工
 
-[runStandardPlayerDamageScenarioSimulation.ts](../../src/application/simulation/runStandardPlayerDamageScenarioSimulation.ts) 组织场景敌人目录的编译与执行，[scenarioSimulationRuntime.ts](../../src/application/simulation/scenarioSimulationRuntime.ts) 提供共用的运行时装配、帧推进与结果收集。
+[runStandardPlayerDamageScenarioSimulation.ts](../../src/application/simulation/runStandardPlayerDamageScenarioSimulation.ts) 组织场景编译和整轴执行。[incrementalScenarioSimulation.ts](../../src/application/simulation/incrementalScenarioSimulation.ts) 对比构筑和逐帧输入，在最早变化帧之前复用切面。接续组的全部成员都按锚点帧登记，修改后续成员也会使该帧及以后的切面失效。
+
+两条路径都通过 [combatRuntimeSession.ts](../../src/core/combat/runtime/combatRuntimeSession.ts) 取得结算快照，再由 [scenarioSimulationRuntime.ts](../../src/application/simulation/scenarioSimulationRuntime.ts) 汇总资源曲线、敌人状态和回执。结算只读取需要的值，完整状态图留给切面保存和恢复。影响后续回执的状态也随切面保存，例如 Buff 上次发布的伤害修正，避免恢复后的首次刷新重复发出变化事件。
 
 `src/core/combat` 按职责组织：`actions` 处理动作序列，`skills` 处理施放、候选和冷却，`abilities` 管理能力宿主与事件响应，`buffs` 管理 Buff 生命周期，`time` 提供时钟，`damage`、`heal`、`resources` 结算数值，`receipt` 记录事实。`runtime` 装配并推进这些系统，不计算另一份伤害。
 
 执行器不认识的操作应交给明确的后续执行器；最终无人支持时必须报错。新增能力须同时接通生成、环境、执行与预检，仅放宽校验不算支持。
 
 关闭敌人自动死亡时，存活木桩的生命耗尽不阻止后续技能和效果。仅对此类目标，“生命值大于 0”条件判为成立，包含绝对生命值和生命比例；自动死亡开启、未出生、已死亡、空目标及其他生命阈值比较均不套用该特例。伤害回执和血条继续记录实际剩余生命，不为通过条件伪造生命值。
+
+### 开局与切面恢复
+
+[战斗程序](../../src/core/combat/runtime/combatRuntimeProgram.ts)描述队伍、敌人、技能和输入规则。[战斗环境](../../src/core/combat/runtime/combatRuntimeEnvironment.ts)提供当前分支的伤害结算、属性查询、事件注册等能力。[装配入口](../../src/core/combat/runtime/combatRuntimeAssembly.ts)为每名干员登记一次技能定义、实体黑板和 Buff 宿主，能力实体和事件响应从同一份目录查找干员。
+
+开局先注册全队的装备和养成监听，再绑定 Buff 生命周期及[连携条件](../../src/core/combat/runtime/operatorComboConditions.ts)。随后按队伍顺序执行各干员的[养成与装备初始化](../../src/core/combat/runtime/operatorInitializations.ts)，启用常驻被动，最后发布入战事件。注册决定监听顺序，装备在启用后才响应事件。
+
+[动作来源](../../src/core/combat/runtime/combatOperationSources.ts)决定动作由谁执行、使用谁的定义、归入哪次施放。投射物回调和能力实体子技能优先按施放身份查找原技能。干员身上的 Buff 可以由另一名干员施加，后续动作按宿主执行，所需的技能及 Buff 定义仍从创建该定义的干员处读取。
+
+新建和恢复的能力实体共用一套推进与结束回调。[恢复流程](../../src/core/combat/runtime/restoration/combatRuntimeAbilityEntityRestoration.ts)把已有的 Buff 容器接回实体。实体结束时，先通知自身和来源，再停用被动、释放自身 Buff、清除待发事件。投射物与普通能力实体共用 Buff 的登记和计时，各自决定回收时机。
+
+[干员的装备、养成与被动](../../src/core/combat/runtime/operatorSources.ts)在恢复时沿用切面内的黑板、动作进度和订阅。装备的启用动作、初始化动作和事件响应共用一份黑板。恢复只重新绑定执行器、停用回调和子 Buff 归属，不能重放开局动作。调整这些流程后，可用[连续编辑对照](../../tools/performance/README.md#连续编辑对照)检查切面续算与从头模拟是否一致。
 
 ## 敌人实例与生命周期
 
@@ -109,7 +123,7 @@
 
 同一技能至少有几种不同的边界：输入帧、费用帧、可操作窗口、显示结束和自然结束。技能块结束不代表伤害结束、任意后续技能均可接续，或 Buff、投射物、能力实体回收。接续合法性仍按具体后续输入检查。
 
-`timelineBlockFrames` 是定义的局部显示边界。[SkillOperableBoundaryRuntime](../../src/core/combat/skills/skillOperableBoundaryRuntime.ts) 根据实际推进发布 `SkillOperableBoundaryReached`，[timelineDisplayTime.ts](../../src/core/projection/timelineDisplayTime.ts) 将它与启动记录配对。边界在帧内更新阶段观察到，连续组在下一输入帧接续。
+`timelineBlockFrames` 是定义的局部显示边界。[技能显示边界](../../src/core/combat/skills/skillOperableBoundaryRuntime.ts) 根据实际推进发布 `SkillOperableBoundaryReached`，[timelineDisplayTime.ts](../../src/core/projection/timelineDisplayTime.ts) 将它与启动记录配对。边界在帧内更新阶段观察到，连续组在下一输入帧接续。
 
 显示参照只有三类：普攻连段按连段接续窗口；其他技能统一参照普攻接续；特殊覆盖规则显式指定参照技能，优先于前两类。其他技能不会因更早允许战技或连携接续而缩短块宽。诀处决局部 34 帧的窗口只允许战技与连携，不决定块尾；普攻仍须超过局部 51 帧保护，末击卡肉会延长对应的轴时间。显示参照不改变输入门禁。
 
@@ -146,7 +160,9 @@ Buff 回收后的句柄如何处理，见[切面的身份与引用](checkpoints.
 
 方案保存自动切换开关和用户放置的手动切人标记。开局主控取首个有干员的轨道；手动标记在同帧技能输入之前执行。开启自动切换后，普通攻击操作、处决和下落攻击在实际提交输入时切到执行干员。已经是主控时不重复切换；技能自身的可执行性检查仍照常进行。
 
-编译器把初始身份、自动切换开关和手动排程组成 `OperatorControlConfiguration`。固定排程按当前帧执行手动标记；逐帧模拟不预装未来标记，由调用方通过 `CombatFrameInput.controlledOperatorId` 提交。这两种入口最终都调用 `OperatorControlRuntime` 更新身份。自动切换依据玩家操作和实际技能类型，不依据技能库分组，也不提前按技能块位置推断。
+模拟从首个有效输入帧开始，最晚从第 0 帧开始。如果该帧有手动切人标记，最后一条指定的干员在开场初始化时就是主控，不触发离场冷却。回放里的切人按键仍是实际操作，按松键时刻处理。
+
+[手动标记按帧索引](../../src/core/combat/runtime/scheduledMarkerInputs.ts)。整轴模拟从索引读取当前帧，逐帧模拟由调用方提交相同的输入。同帧切人取最后一项，物品、闪避和外部事件保留各自的执行阶段和声明顺序。恢复固定排程时，切面之前已经处理的输入必须一致。改变已执行的操作需要从更早的切面或开场重新计算。
 
 主控运行时先完整更新全队身份，再发布切到前台／后台的游戏事件；自动切换另外记录 `AutomaticControlSwitched` 回执。查询主控的条件读取同一份当前状态。连续组使用实际输入帧，紧凑排列和普通模拟采用相同规则。
 

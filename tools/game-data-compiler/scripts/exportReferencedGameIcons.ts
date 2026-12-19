@@ -1,12 +1,13 @@
+import { isMain } from './cli.ts';
 import { createHash } from 'node:crypto';
 import { generateImageCatalog } from './generateImageCatalog.ts';
 import { access, copyFile, mkdir, readFile, readdir, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
 import sharp from 'sharp';
-import { runConcurrent } from './downloadGameDataSources.ts';
+import { runConcurrent } from '../src/io.ts';
 import { AkedbSnapshot, DEFAULT_CDN, isMissingResource } from './gameDataProviders.ts';
 import { loadLocalImageSources } from './localImageSources.ts';
+import { GAME_IMAGE_DIRECTORIES } from '../../../src/core/game-data/imageCatalog.ts';
 import { readGameIconReferences } from '../src/compiler/publication/gameIconReferences.ts';
 import { requireRecord, requireNonEmptyString } from '../src/source/primitives.ts';
 
@@ -666,15 +667,7 @@ async function pruneUnreferencedAssets(
   outputRoot: string,
 ): Promise<readonly string[]> {
   const retained = new Set(references.map(reference => reference.publicPath.toLowerCase()));
-  const managedRoots = [
-    'icons',
-    'operators',
-    'weapons',
-    'equipment',
-    'consumables',
-    'enemies',
-    'contingency_contract',
-  ].map(name => path.join(outputRoot, name));
+  const managedRoots = GAME_IMAGE_DIRECTORIES.map(name => path.join(outputRoot, name));
   const files = (await Promise.all(managedRoots.map(listFiles))).flat();
   const removed: string[] = [];
   for (const filePath of files) {
@@ -761,7 +754,7 @@ export async function exportReferencedGameIcons(arguments_: ExportGameIconsArgum
   };
 }
 
-if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {
+if (isMain(import.meta.url)) {
   exportReferencedGameIcons(parseArguments(process.argv.slice(2))).catch(error => {
     console.error(error);
     process.exitCode = 1;

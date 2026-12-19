@@ -1,9 +1,10 @@
+import type { TrackGearSlot } from './trackEquipment';
 import type { ScenarioMarkerDocument } from './scenarioMarkers';
 import type { BattleInputRecording } from '../input-recording/battleInputRecording';
 import type { StageEnemyIdentity } from '../../../packages/game-data-contract/src/enemies';
 export type { StageEnemyIdentity } from '../../../packages/game-data-contract/src/enemies';
 import type { SkillBuffDefinition } from '../../../packages/game-data-contract/src/buffs';
-import type { SimulationRandomMode } from '../combat/random/simulationRandom';
+import type { SimulationRandomSettings } from '../combat/random/simulationRandom';
 import type { GlobalEffectDefinition } from '../game-data/globalEffectDefinition';
 import type { PlayerSkillInput } from '../game-data/operatorDefinition';
 import type { SkillGraphPresentation } from './graphPresentation';
@@ -72,56 +73,33 @@ export interface ProjectTemplateOriginDocument {
   templateId: string;
 }
 
-export interface ProjectOperatorTemplateDocument {
+export interface ProjectTemplateDocument<T> {
   id: string;
   name: string;
   origin?: ProjectTemplateOriginDocument;
-  definition: OperatorDefinition;
+  definition: T;
   /** 项目自定义资源的画布坐标，以对象内路径为键；不参与战斗。 */
-  graphPresentations?: Readonly<Record<string, SkillGraphPresentation>>;
-}
-
-export interface ProjectWeaponTemplateDocument {
-  id: string;
-  name: string;
-  origin?: ProjectTemplateOriginDocument;
-  definition: WeaponDefinition;
-  graphPresentations?: Readonly<Record<string, SkillGraphPresentation>>;
-}
-
-export interface ProjectGearTemplateDocument {
-  id: string;
-  name: string;
-  origin?: ProjectTemplateOriginDocument;
-  definition: GearDefinition;
-  graphPresentations?: Readonly<Record<string, SkillGraphPresentation>>;
-}
-
-export interface ProjectGearSetTemplateDocument {
-  id: string;
-  name: string;
-  origin?: ProjectTemplateOriginDocument;
-  definition: GearSetDefinition;
-  graphPresentations?: Readonly<Record<string, SkillGraphPresentation>>;
-}
-
-export interface ProjectGlobalEffectTemplateDocument {
-  id: string;
-  name: string;
-  origin?: ProjectTemplateOriginDocument;
-  definition: GlobalEffectDefinition;
   graphPresentations?: Readonly<Record<string, SkillGraphPresentation>>;
 }
 
 /** 随项目保存、由全部场景实例共享的自定义模板库。 */
 export interface ProjectDefinitionLibraryDocument {
-  operators: Record<string, ProjectOperatorTemplateDocument>;
-  weapons: Record<string, ProjectWeaponTemplateDocument>;
-  gears: Record<string, ProjectGearTemplateDocument>;
-  gearSets: Record<string, ProjectGearSetTemplateDocument>;
+  operators: Record<string, ProjectTemplateDocument<OperatorDefinition>>;
+  weapons: Record<string, ProjectTemplateDocument<WeaponDefinition>>;
+  gears: Record<string, ProjectTemplateDocument<GearDefinition>>;
+  gearSets: Record<string, ProjectTemplateDocument<GearSetDefinition>>;
   /** 自定义全局效果；目录可省略表示空库。 */
-  globalEffects?: Record<string, ProjectGlobalEffectTemplateDocument>;
+  globalEffects?: Record<string, ProjectTemplateDocument<GlobalEffectDefinition>>;
 }
+
+export const PROJECT_TEMPLATE_COLLECTIONS = {
+  operator: 'operators',
+  weapon: 'weapons',
+  gear: 'gears',
+  gearSet: 'gearSets',
+  globalEffect: 'globalEffects',
+} as const satisfies Record<string, keyof ProjectDefinitionLibraryDocument>;
+export type ProjectTemplateKind = keyof typeof PROJECT_TEMPLATE_COLLECTIONS;
 
 /** 操作段的配置位置及其试图释放的技能。武器被动不产生玩家操作段。 */
 export type DefinitionActionSource = {
@@ -161,7 +139,7 @@ export interface SkillCastDocument {
   /** 用于找到游戏数据中的技能模板。 */
   source: SkillCastSource;
   placement: SkillCastPlacementDocument;
-  /** 纯展示覆盖（颜色、锁定等），不包含技能逻辑。 */
+  /** 编辑器展示与禁用状态。只有 disabled 会改变参与模拟的技能块。 */
   presentation?: {
     graph?: SkillGraphPresentation;
     locked?: boolean;
@@ -190,12 +168,7 @@ export interface TrackDocument {
   /** 轨道当前装备的武器实例；null 表示未装备。 */
   weapon: WeaponInstanceDocument | null;
   /** 轨道四个装备槽的实例；未装备的槽位为 null。 */
-  gears: {
-    armor: GearInstanceDocument | null;
-    gloves: GearInstanceDocument | null;
-    accessory1: GearInstanceDocument | null;
-    accessory2: GearInstanceDocument | null;
-  };
+  gears: Record<TrackGearSlot, GearInstanceDocument | null>;
   initialState: {
     ultimateEnergy: number;
     maxUltimateEnergyOverride?: number;
@@ -204,7 +177,8 @@ export interface TrackDocument {
 }
 
 /** 四条时间轴轨道使用的稳定零基序号。 */
-export type TrackIndex = 0 | 1 | 2 | 3;
+export const TRACK_INDICES = [0, 1, 2, 3] as const;
+export type TrackIndex = (typeof TRACK_INDICES)[number];
 /** 固定包含四个槽位的队伍轨道列表。 */
 export type TrackListDocument = [
   TrackDocument | null,
@@ -303,24 +277,12 @@ export interface BattleDocument {
     spRecoveryPerSecond: number;
   };
   /** 场景随机策略；旧项目省略时使用期望模式和种子 0。 */
-  random?: {
-    mode: SimulationRandomMode;
-    globalSeed: number;
-  };
+  random?: SimulationRandomSettings;
   /** 方案级输入规则；省略时默认开启自动切换。自动切换回执不作为标记持久化。 */
   automaticControlSwitches?: boolean;
   automaticPickup?: boolean;
   /** 仅仲裁同帧触发的连携；身份为方案轨道 ID，关闭时保留编辑顺序。 */
   comboSkillPriority?: { enabled: boolean; operatorOrder: string[] };
-}
-
-/**
- * 场景自带完整历史输入；来源仅用于导航，不参与恢复或有效性检查。
- */
-export interface ScenarioInheritanceDocument {
-  sourceScenarioId: string;
-  /** 最早可编辑的输入帧，历史为严格小于此帧的输入。 */
-  frame: number;
 }
 
 /** 方案对一条全局效果资产的引用；定义只由项目资产库或内置仓库持有。 */
@@ -364,12 +326,11 @@ export interface ScenarioEditorDocument {
   };
 }
 
-/** 一个可独立编辑、模拟或从其他场景边界继承的完整场景。 */
+/** 一个可独立编辑和模拟的完整场景。 */
 export interface ScenarioDocument {
   markers: ScenarioMarkerDocument[];
   id: string;
   name: string;
-  inheritance?: ScenarioInheritanceDocument;
   /** 供重新推演的原始录制及其在时间轴上的起始帧。 */
   inputRecording?: { startFrame: number; recording: BattleInputRecording };
   tracks: TrackListDocument;

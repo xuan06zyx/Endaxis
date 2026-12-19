@@ -1,15 +1,9 @@
-import type { CompiledTargetQuery } from '../../compiler/compiledGraphData';
+import type { OperationFor, ResolvedCombatStepForKind } from '../../compiler/combatProgram';
 
-import { stringInputExpression } from '../../compiler/compiledGraphData';
-import type { CompiledStringInput, CompiledCondition } from '../../compiler/compiledGraphData.ts';
-
-import type {
-  ResolvedCombatOperationStep,
-  ResolvedCombatStepForKind,
-} from '../../compiler/combatProgram';
+import { resolveActionStringOperand } from '../actions/actionBlackboard';
 
 import type { CombatSkillCastInfo } from '../state/foundationState';
-import type { CombatOperationContext, CombatOperationExecutor } from './skillRuntime';
+import type { QueryCombatTargets, CombatOperationContext } from './skillRuntime';
 import { operationProducer } from '../receipt/combatObjectIdentity';
 import type { CombatObjectRef } from '../receipt/combatReceipt';
 import {
@@ -21,10 +15,7 @@ type CastStep = ResolvedCombatStepForKind<'castSkillDuringAction'>;
 
 export interface SkillCastOperationExecutorDependencies {
   readonly casterId: string;
-  readonly queryTargets?: (
-    query: CompiledTargetQuery,
-    context: CombatOperationContext,
-  ) => readonly RuntimeTargetRef[];
+  readonly queryTargets?: QueryCombatTargets;
   readonly interruptCurrentSkill?: (target: RuntimeTargetRef) => void;
   readonly request: (
     request: {
@@ -38,14 +29,13 @@ export interface SkillCastOperationExecutorDependencies {
     caster?: RuntimeTargetRef,
     context?: CombatOperationContext,
   ) => void;
-  readonly delegate: CombatOperationExecutor;
 }
 
 /** 对应 AbilitySystem.m_postSkillTryCastRequest：同步动作只覆盖写单槽请求。 */
-export class SkillCastOperationExecutor implements CombatOperationExecutor {
+export class SkillCastOperationExecutor {
   constructor(readonly dependencies: SkillCastOperationExecutorDependencies) {}
 
-  execute(step: ResolvedCombatOperationStep, context?: CombatOperationContext): boolean {
+  execute(step: OperationFor<'skillCasts'>, context?: CombatOperationContext): boolean {
     if (step.kind === 'interruptCurrentSkill') {
       const { queryTargets, interruptCurrentSkill } = this.dependencies;
       if (!queryTargets || !interruptCurrentSkill || !context)
@@ -54,19 +44,7 @@ export class SkillCastOperationExecutor implements CombatOperationExecutor {
       if (target !== undefined) interruptCurrentSkill(target);
       return true;
     }
-    if (step.kind !== 'castSkillDuringAction') {
-      return this.dependencies.delegate.execute(step, context);
-    }
     return this.#request(step, context);
-  }
-
-  end(step: ResolvedCombatOperationStep, context?: CombatOperationContext): void {
-    if (step.kind === 'castSkillDuringAction' || step.kind === 'interruptCurrentSkill') return;
-    this.dependencies.delegate.end?.(step, context);
-  }
-
-  evaluate(condition: CompiledCondition, context?: CombatOperationContext): boolean {
-    return this.dependencies.delegate.evaluate(condition, context);
   }
 
   #request(step: CastStep, context: CombatOperationContext | undefined): boolean {
@@ -115,7 +93,11 @@ export class SkillCastOperationExecutor implements CombatOperationExecutor {
     if (step.parameters.inheritSourceSkillCastInfo && inherited === undefined) {
       throw new Error('deferred skill cast requires source SkillCastInfo');
     }
-    const nativeSkillId = resolveNativeSkillId(step.parameters.skillId, context);
+    const nativeSkillId = resolveActionStringOperand(
+      step.parameters.skillId,
+      context?.blackboard,
+      'deferred skill id',
+    );
     const request = {
       nativeSkillId,
       inputTarget: inputTarget === null ? null : { ...inputTarget },
@@ -130,17 +112,4 @@ export class SkillCastOperationExecutor implements CombatOperationExecutor {
     else this.dependencies.request(request, caster, context);
     return true;
   }
-}
-
-function resolveNativeSkillId(
-  operand: CompiledStringInput,
-  context: CombatOperationContext | undefined,
-): string {
-  const expression = stringInputExpression(operand);
-  if (typeof expression === 'string') return expression;
-  const value = context?.blackboard.getString(expression.blackboardKey);
-  if (value === undefined || value.length === 0) {
-    throw new Error(`deferred skill id blackboard '${expression.blackboardKey}' is missing`);
-  }
-  return value;
 }

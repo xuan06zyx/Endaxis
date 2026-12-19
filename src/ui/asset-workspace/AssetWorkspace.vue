@@ -1,9 +1,12 @@
 <script setup lang="ts">
+import { createUuid } from '../../platform/uuid';
 import { structuredFieldContextKey } from '../field-editor/structuredFieldContext';
-import { editorPanelWidth } from '../action-graph/editorPanelGeometry';
+import { useEditorPanelResize } from '../editor/useEditorPanelResize';
+import { createInteractionSession } from '../interaction/interactionSession';
+import { usePointerDrag } from '../interaction/usePointerDrag';
 import { ownedActionResourceNavigationKey } from '../field-editor/ownedResourceNavigation';
 import { ownedActionResourceLink } from './ownedActionResourceNavigation';
-import { computed, provide, markRaw, onBeforeUnmount, reactive, ref, toRaw, type Raw } from 'vue';
+import { computed, provide, markRaw, reactive, ref, toRaw, type Raw } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { EaButton, EaCloseButton, EaInput } from '@/design-system';
 import { ElConfigProvider } from 'element-plus';
@@ -18,7 +21,7 @@ import AssetCatalogBrowser from './AssetCatalogBrowser.vue';
 import ResourceTools from './ResourceTools.vue';
 import WorkspaceIcon from './WorkspaceIcon.vue';
 import AssetResourceContent from './AssetResourceContent.vue';
-import { skillTypeLabelKey } from './skillTypeLabelKey';
+import { skillTypeLabelKey } from '../skillTypeLabelKey';
 import {
   OperatorResourceEditError,
   type OperatorResourceCommand,
@@ -60,6 +63,7 @@ import {
 const props = defineProps<{
   assets: readonly WorkspaceAssetSource[];
   initialAsset: string;
+  readOnly?: boolean;
   initialReference?: ReferenceNavigationTarget;
   sharedSources?: readonly CommonDefinitionSource[];
   saveAsset: (request: WorkspaceAssetSave) => void | Promise<void>;
@@ -84,15 +88,17 @@ const draft = computed(() => {
   void revision.value;
   return active.value.session.current;
 });
-const custom = computed(() => active.value.session.history.editable);
-const canCustomize = computed(() => !custom.value && supportsCustomAsset(draft.value.edit));
+const editable = computed(() => !props.readOnly && active.value.session.history.editable);
+const canCustomize = computed(
+  () => !props.readOnly && !editable.value && supportsCustomAsset(draft.value.edit),
+);
 const canUndo = computed(() => {
   void revision.value;
-  return active.value.session.history.canUndo;
+  return editable.value && active.value.session.history.canUndo;
 });
 const canRedo = computed(() => {
   void revision.value;
-  return active.value.session.history.canRedo;
+  return editable.value && active.value.session.history.canRedo;
 });
 const selection = resourceEditorSelection(() => activeView.value);
 const { field } = selection;
@@ -100,8 +106,8 @@ const browserVisible = ref(false);
 const browserElement = ref<HTMLElement>();
 const browserHeight = ref<number>();
 const browserResizing = ref(false);
-let browserResize:
-  { pointerId: number; y: number; height: number; previous: number | undefined } | undefined;
+const panelSession = createInteractionSession();
+const browserDrag = usePointerDrag('asset-browser', panelSession);
 function setBrowserHeight(height: number) {
   const maximum = Math.max(120, (workspaceElement.value?.clientHeight ?? window.innerHeight) - 150);
   browserHeight.value = Math.max(Math.min(180, maximum), Math.min(maximum, height));
@@ -109,26 +115,16 @@ function setBrowserHeight(height: number) {
 function startBrowserResize(event: PointerEvent) {
   if (event.button !== 0 || !browserElement.value) return;
   event.preventDefault();
-  browserResize = {
-    pointerId: event.pointerId,
-    y: event.clientY,
-    height: browserElement.value.clientHeight,
-    previous: browserHeight.value,
-  };
-  browserResizing.value = true;
-  (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
-}
-function moveBrowserResize(event: PointerEvent) {
-  if (browserResize?.pointerId !== event.pointerId) return;
-  setBrowserHeight(browserResize.height + browserResize.y - event.clientY);
-}
-function endBrowserResize(event: PointerEvent) {
-  if (browserResize?.pointerId !== event.pointerId) return;
-  if (event.type === 'pointercancel') browserHeight.value = browserResize.previous;
-  browserResize = undefined;
-  browserResizing.value = false;
-  const target = event.currentTarget as HTMLElement;
-  if (target.hasPointerCapture(event.pointerId)) target.releasePointerCapture(event.pointerId);
+  const height = browserElement.value.clientHeight;
+  const previous = browserHeight.value;
+  const move = (next: PointerEvent) => setBrowserHeight(height + event.clientY - next.clientY);
+  if (
+    browserDrag.begin(event, move, release => {
+      if (!release) browserHeight.value = previous;
+      browserResizing.value = false;
+    })
+  )
+    browserResizing.value = true;
 }
 function resizeBrowserByKey(event: KeyboardEvent) {
   if (!['ArrowUp', 'ArrowDown', 'Home'].includes(event.key)) return;
@@ -165,39 +161,11 @@ const family = computed(() =>
   graphOpen.value ? 'graph' : draft.value.edit.kind === 'operator' ? 'operator' : 'data',
 );
 const layout = computed(() => layouts[family.value]);
-const resizingPanel = ref<'left' | 'right' | null>(null);
-let stopResize: (() => void) | undefined;
-function resizePanel(side: 'left' | 'right', event: PointerEvent) {
-  if (event.button !== 0) return;
-  event.preventDefault();
-  stopResize?.();
-  resizingPanel.value = side;
-  const startX = event.clientX,
-    startWidth = layout.value[side],
-    target = layout.value;
-  const move = (next: PointerEvent) => {
-    const width = workspaceElement.value?.clientWidth ?? 1200;
-    const other =
-      side === 'left' ? (target.rightOpen ? target.right : 0) : target.leftOpen ? target.left : 0;
-    target[side] = editorPanelWidth(
-      startWidth + (next.clientX - startX) * (side === 'left' ? 1 : -1),
-      width,
-      other,
-    );
-  };
-  const end = () => {
-    window.removeEventListener('pointermove', move);
-    window.removeEventListener('pointerup', end);
-    window.removeEventListener('pointercancel', end);
-    stopResize = undefined;
-    resizingPanel.value = null;
-  };
-  window.addEventListener('pointermove', move);
-  window.addEventListener('pointerup', end);
-  window.addEventListener('pointercancel', end);
-  stopResize = end;
-}
-onBeforeUnmount(() => stopResize?.());
+const { resizingPanel, resizePanel, setPanelWidth } = useEditorPanelResize(
+  workspaceElement,
+  () => layout.value,
+  panelSession,
+);
 function resetLayout() {
   Object.assign(
     layout.value,
@@ -409,6 +377,7 @@ const graphSkill = computed(() =>
     : undefined,
 );
 const graphEditor = useWorkspaceGraphEditor({
+  editable: () => editable.value,
   session: () => {
     void revision.value;
     return active.value.session;
@@ -451,7 +420,7 @@ const graphPanelProps = computed(() => ({
   editor: graphEditor,
   referenceChoices: referenceChoices.value,
   skill: !!graphSkill.value,
-  readonly: !custom.value,
+  readonly: !editable.value,
   resourceKey: `${activeKey.value}:${active.value.asset}`,
   label: selected.value.name,
   identity: selected.value.definitionResource.identity,
@@ -583,7 +552,7 @@ async function customize() {
   if (!canLeaveGraphFields()) return;
   if (!canCustomize.value) return;
   const source = active.value.session.source;
-  const id = `project:${source.edit.kind}:${crypto.randomUUID()}`;
+  const id = `project:${source.edit.kind}:${createUuid()}`;
   const key = `${source.edit.kind}:${id}`;
   documents.value.push({
     ...active.value,
@@ -594,6 +563,7 @@ async function customize() {
   activate(key);
 }
 function editOperatorResources(command: OperatorResourceCommand) {
+  if (!editable.value) return;
   try {
     active.value.session.editOperatorResources(command);
     revision.value++;
@@ -609,6 +579,7 @@ function editOperatorResources(command: OperatorResourceCommand) {
   }
 }
 function change(path: readonly (string | number)[], value: unknown) {
+  if (!editable.value) return;
   try {
     active.value.session.change(path, value);
     revision.value++;
@@ -618,6 +589,7 @@ function change(path: readonly (string | number)[], value: unknown) {
   }
 }
 function rename(name: string) {
+  if (!editable.value) return;
   try {
     active.value.session.rename(name);
     revision.value++;
@@ -626,7 +598,7 @@ function rename(name: string) {
   }
 }
 function undo(direction: number) {
-  if (!custom.value || saving.value || !canLeaveGraphFields()) return;
+  if (!editable.value || saving.value || !canLeaveGraphFields()) return;
   if (graphOpen.value && !resourceDiscovery.value.error) graphEditor.cancelConnection();
   if (direction < 0) active.value.session.history.undo();
   else active.value.session.history.redo();
@@ -645,7 +617,7 @@ function onWorkspaceKeydown(event: KeyboardEvent) {
   undo(key === 'y' || event.shiftKey ? 1 : -1);
 }
 async function save() {
-  if (!custom.value || saving.value) return;
+  if (!editable.value || saving.value) return;
   if (!canLeaveGraphFields()) return;
   saving.value = true;
   try {
@@ -729,7 +701,7 @@ browserVisible.value = true;
           <EaButton v-if="canCustomize" size="sm" @click="customize"
             ><WorkspaceIcon name="copy" />{{ tr('integration.customize') }}</EaButton
           >
-          <EaButton v-if="custom" size="sm" :disabled="saving" @click="save"
+          <EaButton v-if="editable" size="sm" :disabled="saving" @click="save"
             ><WorkspaceIcon name="check" />{{ tr('integration.save') }}</EaButton
           >
           <EaCloseButton :label="tr('close')" :disabled="saving" @click="requestClose" />
@@ -832,8 +804,8 @@ browserVisible.value = true;
             </EaButton>
           </div>
           <span class="ap-mode"
-            ><WorkspaceIcon :name="custom ? 'unlock' : 'lock'" :size="12" />{{
-              tr(custom ? 'draft' : 'readonly')
+            ><WorkspaceIcon :name="editable ? 'unlock' : 'lock'" :size="12" />{{
+              tr(editable ? 'draft' : 'readonly')
             }}</span
           >
           <WorkspaceGraphPanels
@@ -879,8 +851,8 @@ browserVisible.value = true;
             :aria-label="tr('workspace.toolsWidth')"
             tabindex="0"
             @pointerdown="resizePanel('left', $event)"
-            @keydown.left.prevent="layout.left = Math.max(160, layout.left - 10)"
-            @keydown.right.prevent="layout.left = Math.min(360, layout.left + 10)"
+            @keydown.left.stop.prevent="setPanelWidth('left', layout.left - 10)"
+            @keydown.right.stop.prevent="setPanelWidth('left', layout.left + 10)"
           />
           <section
             :ref="value => (skillGraphEditor.editorRoot = value as HTMLElement)"
@@ -901,7 +873,7 @@ browserVisible.value = true;
               v-else
               :edit="draft.edit"
               :name="draft.name"
-              :custom="custom"
+              :custom="editable"
               :resource="selected"
               :resources="resources"
               :page="activeView.page"
@@ -925,8 +897,8 @@ browserVisible.value = true;
             :aria-label="tr('workspace.inspectorWidth')"
             tabindex="0"
             @pointerdown="resizePanel('right', $event)"
-            @keydown.left.prevent="layout.right = Math.min(360, layout.right + 10)"
-            @keydown.right.prevent="layout.right = Math.max(160, layout.right - 10)"
+            @keydown.left.stop.prevent="setPanelWidth('right', layout.right + 10)"
+            @keydown.right.stop.prevent="setPanelWidth('right', layout.right - 10)"
           />
           <aside v-show="layout.rightOpen && !focused" class="ap-inspector">
             <div class="ap-section-heading">{{ tr('inspector') }}</div>
@@ -955,7 +927,7 @@ browserVisible.value = true;
                     field === 'baseAttackAtLevelNodes'
                   "
                   :values="draft.edit.definition.baseAttackAtLevelNodes"
-                  :readonly="!custom || saving"
+                  :readonly="!editable || saving"
                   @change="change(fieldPath, $event)"
                 />
                 <DefinitionField
@@ -965,7 +937,7 @@ browserVisible.value = true;
                   :path="fieldPath"
                   :value="selectedValue[field]"
                   :schema="inspectorSchema"
-                  :editable="custom && !saving"
+                  :editable="editable && !saving"
                   :reference-choices="referenceChoices"
                   root
                   @change="change"
@@ -977,12 +949,12 @@ browserVisible.value = true;
                   >{{ tr('integration.assetName')
                   }}<EaInput
                     :model-value="draft.name"
-                    :disabled="!custom || saving"
+                    :disabled="!editable || saving"
                     @change="rename"
                 /></label>
                 <p class="ap-explanation">{{ tr('workspace.selectionHint') }}</p>
               </template>
-              <div v-if="!custom" class="ap-readonly-note">
+              <div v-if="!editable" class="ap-readonly-note">
                 <WorkspaceIcon name="lock" :size="14" />
                 <p>{{ tr(canCustomize ? 'readonlyHelp' : 'integration.readonlyAsset') }}</p>
                 <EaButton v-if="canCustomize" size="sm" @click="customize">{{
@@ -1008,10 +980,6 @@ browserVisible.value = true;
             aria-orientation="horizontal"
             :aria-label="tr('browser.resize')"
             @pointerdown="startBrowserResize"
-            @pointermove="moveBrowserResize"
-            @pointerup="endBrowserResize"
-            @pointercancel="endBrowserResize"
-            @lostpointercapture="endBrowserResize"
             @keydown="resizeBrowserByKey"
             @dblclick="browserHeight = undefined"
           />
@@ -1032,7 +1000,6 @@ browserVisible.value = true;
             :assets="browserAssets"
             :selected="activeKey"
             @navigate="openSource"
-            @close="browserVisible = false"
           />
         </section>
         <section

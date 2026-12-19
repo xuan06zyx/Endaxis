@@ -1,9 +1,10 @@
 import type { CompiledAbilityEntityChildSkillProgram } from '../../compiler/combatProgram';
-import type { RuntimeTargetRef } from '../../game-data/logicalAbilityEntity';
+import {
+  logicalAbilityEntityRuntimeId,
+  type RuntimeTargetRef,
+} from '../../game-data/logicalAbilityEntity';
 import { ActionBlackboard } from '../actions/actionBlackboard';
-import { hasActiveCombatOperationState } from '../actions/combatOperationHostInspection';
 import type { BuffApplicationHandle } from '../buffs/buffOperationExecutor';
-import type { DamageCalculationSnapshotProgram } from '../damage/damageCalculationSnapshots';
 import type { AbilitySkillPayload } from '../events/combatAbilityEvent';
 import type { CombatSemanticEventRuntime } from '../events/combatSemanticEventRuntime';
 import type { CombatReceiptSink } from '../receipt/combatReceipt';
@@ -21,7 +22,6 @@ import type {
 import { COMBAT_FRAMES_PER_SECOND, type CombatClock } from '../time/combatClock';
 import { uniformAbilityTickDeltas } from '../time/timeDilationRuntime';
 import { AbilitySystemRuntime } from './abilitySystemRuntime';
-import type { ProjectileCallbackPrograms } from './projectileCallbackPrograms';
 
 /** 同一实体的技能共享当前技能和施放状态；技能本身仍各自保存时间轴与冷却。 */
 export class EntitySkillHostGroup {
@@ -105,12 +105,10 @@ export type CallbackSkillHostFactory = (
   operations: CombatOperationExecutor,
   restored?: {
     readonly state: CallbackSkillHostState;
-    readonly damageSnapshotProgram: DamageCalculationSnapshotProgram;
     readonly resolveAttachedBuff: (reference: BuffReference) => BuffApplicationHandle | undefined;
   },
   binding?: {
     readonly blackboard: ActionBlackboard;
-    readonly damageSnapshotProgram: DamageCalculationSnapshotProgram;
     readonly semanticEvents?: CombatSemanticEventRuntime;
     readonly addAbilityChildBuff?: (child: BuffApplicationHandle) => void;
     readonly interruptCurrentSkill: boolean;
@@ -124,7 +122,6 @@ export function createCallbackSkillHostFactory(dependencies: {
   readonly receipt: CombatReceiptSink;
   readonly definitionOperatorId: string;
   readonly allocateSkillCastId: () => number;
-  readonly callbackPrograms?: ProjectileCallbackPrograms;
   readonly emitEvent?: (
     ownerId: string,
     event: 'beforeCastSkill' | 'skillEnd' | 'afterSkillApplyCost' | 'skillInterrupted',
@@ -135,64 +132,33 @@ export function createCallbackSkillHostFactory(dependencies: {
     const target = context.actionOwnerAbilityEntity;
     const source = context.skillCastInfo;
     if (target === undefined) throw new Error('entity skill requires its entity identity');
+    const { castResource, ...actions } = program;
     if (
-      program.castResource.cost.availabilityThreshold !== 0 ||
-      program.castResource.cost.value !== 0 ||
-      program.castResource.maxChargeTime !== 1
+      castResource.cost.availabilityThreshold !== 0 ||
+      castResource.cost.value !== 0 ||
+      castResource.maxChargeTime !== 1
     )
       throw new Error('entity skill requires unsupported costs or multiple charges');
-    const ownerId = `ability-entity:${target.instanceId}`;
-    const directory = dependencies.callbackPrograms;
-    const damageSnapshotProgram =
-      binding?.damageSnapshotProgram ??
-      directory?.resolveDamageSnapshots(directory.register(program));
-    if (
-      restored !== undefined &&
-      damageSnapshotProgram !== undefined &&
-      restored.damageSnapshotProgram !== damageSnapshotProgram
-    )
-      throw new Error('restored callback uses a different damage snapshot program');
-    const boundOperationState = operations.operationHost?.state;
-    if (
-      restored !== undefined &&
-      ((boundOperationState !== undefined &&
-        boundOperationState !== restored.state.skill.operations) ||
-        (boundOperationState === undefined &&
-          hasActiveCombatOperationState(restored.state.skill.operations)))
-    ) {
-      throw new Error('restored callback must use its restored operation host state');
-    }
-    const operationState = boundOperationState ?? restored?.state.skill.operations;
+    const ownerId = logicalAbilityEntityRuntimeId(target.instanceId);
     const skill = new SkillRuntime(
       {
+        ...actions,
         operatorId: dependencies.definitionOperatorId,
-        skillId: program.skillId,
-        ...(program.skillLevel === undefined ? {} : { skillLevel: program.skillLevel }),
-        nativeSkillType: program.nativeSkillType,
-        ...(program.normalSkillSubType === undefined
-          ? {}
-          : { normalSkillSubType: program.normalSkillSubType }),
-        naturalDurationFrames: program.naturalDurationFrames,
-        skillTags: program.skillTags,
-        initialBlackboard: program.initialBlackboard,
-        timelineActions: program.timelineActions,
-        costFrame: program.castResource.costFrame,
-        ...(program.castResource.cooldownSeconds > 0
-          ? { cooldownFrames: program.castResource.cooldownSeconds * COMBAT_FRAMES_PER_SECOND }
+        costFrame: castResource.costFrame,
+        ...(castResource.cooldownSeconds > 0
+          ? { cooldownFrames: castResource.cooldownSeconds * COMBAT_FRAMES_PER_SECOND }
           : {}),
-        costs: [program.castResource.cost],
+        costs: [castResource.cost],
       },
       {
         clock: dependencies.clock,
         receipt: dependencies.receipt,
         resources: null,
         allocateSkillCastId: dependencies.allocateSkillCastId,
-        operations,
+        createOperations: () => operations,
         semanticEvents: binding?.semanticEvents,
         addAbilityChildBuff: binding?.addAbilityChildBuff,
         currentTarget: context.currentTarget,
-        ...(operationState === undefined ? {} : { operationState }),
-        ...(damageSnapshotProgram === undefined ? {} : { damageSnapshotProgram }),
         actionBlackboard:
           restored === undefined
             ? (binding?.blackboard ??
@@ -219,7 +185,6 @@ export function createCallbackSkillHostFactory(dependencies: {
         ? undefined
         : {
             state: restored.state.skill,
-            damageSnapshotProgram: restored.damageSnapshotProgram,
             resolveAttachedBuff: restored.resolveAttachedBuff,
           },
     );

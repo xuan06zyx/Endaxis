@@ -1,75 +1,58 @@
-import type { CompiledCondition } from '../../compiler/compiledGraphData.ts';
-import type { CombatStepParameters } from '../../../../packages/game-data-contract/src/actions';
-
-import type { CombatOperationContext } from './skillRuntime';
-/** 切换原生技能槽后续选择的技能；当前释放已经持有的 SkillRuntime 引用不会改变。 */
-import type { ResolvedCombatOperationStep } from '../../compiler/combatProgram';
-import type { CombatOperationExecutor } from './skillRuntime';
-import type { NativeSkillType } from '../../game-data/operatorDefinition';
-import type { RegisteredBasicAttackMapping } from '../state/abilityState';
-import type { ActionRegistrationState } from '../state/actionState';
+import type { OperationFor } from '../../compiler/combatProgram';
+import type { AbilitySystemRuntime } from '../abilities/abilitySystemRuntime';
 import { resolveActionValueOperand } from '../actions/actionBlackboard';
+import { releaseActionRegistration, requireOperationState } from '../actions/operationStepData';
+import type { AbilitySystemState, RegisteredBasicAttackMapping } from '../state/abilityState';
+import type { ActionRegistrationState, OperationStepData } from '../state/actionState';
+import type { CombatOperationContext } from './skillRuntime';
 
-export interface SkillSlotOperationExecutorOptions {
-  readonly changeSkillSlot: (
-    skillSlotKey: string,
-    targetSkillKey: string,
-    inheritOriginSkillCooldownProgress: boolean,
-    cacheTimeSeconds?: number,
-  ) => void;
-  readonly replaceSkillSlot?: (parameters: {
-    readonly skillSlotKey: string;
-    readonly targetSkillKey: string;
-    readonly revertedSkillKey?: string;
-    readonly durationSeconds?: number;
-    readonly inheritOriginSkillCooldownProgress: boolean;
-  }) => number;
-  readonly finishSkillSlotReplacement?: (skillSlotKey: string, registrationId: number) => void;
-  readonly activatePlayerActionMode?: (modeId: string) => number;
-  readonly finishPlayerActionMode?: (registrationId: number) => void;
-  readonly overrideBasicAttackMapping?: (mapping: RegisteredBasicAttackMapping) => number;
-  readonly finishBasicAttackMapping?: (registrationId: number) => void;
-  readonly clearOffsetTargetSkillId?: () => void;
-  readonly setMultiDashLimit?: (limit: number | null) => void;
-  readonly registerMovementGait?: (
-    ownerId: string,
-    parameters: Readonly<CombatStepParameters['limitMovementGait']>,
-  ) => number;
-  readonly finishMovementGait?: (ownerId: string, id: number) => void;
-  readonly changeNativeSkillType?: (skillKey: string, nativeSkillType: NativeSkillType) => void;
-  readonly delegate: CombatOperationExecutor;
+export interface SkillSlotOwner extends Pick<
+  AbilitySystemRuntime,
+  | 'activatePlayerActionMode'
+  | 'finishPlayerActionModeActivation'
+  | 'overrideBasicAttackMapping'
+  | 'finishBasicAttackMapping'
+  | 'changeNativeSkillType'
+> {
+  readonly skillSlots: Pick<AbilitySystemRuntime['skillSlots'], 'change' | 'replace' | 'finish'>;
+  readonly runtimeState: Pick<
+    AbilitySystemState,
+    | 'movementGaitActionCount'
+    | 'skillMovementGaitLimit'
+    | 'comboOffsetTargetSkillKey'
+    | 'overrideMultiDashLimit'
+  >;
 }
 
-export class SkillSlotOperationExecutor implements CombatOperationExecutor {
-  constructor(readonly options: SkillSlotOperationExecutorOptions) {}
+/** 槽位切换只改变后续技能的选择，当前释放继续持有原技能。 */
+export class SkillSlotOperationExecutor {
+  constructor(private readonly ability: (ownerId?: string) => SkillSlotOwner) {}
 
-  execute(step: ResolvedCombatOperationStep, context?: CombatOperationContext): boolean {
+  execute(
+    step: OperationFor<'skillSlots'>,
+    context?: CombatOperationContext,
+    data?: OperationStepData,
+  ): boolean {
     if (step.kind === 'limitMovementGait') {
-      const state = context?.actionRegistrationState;
-      const owner = context?.actionOwnerId;
-      const register = this.options.registerMovementGait;
-      const finish = this.options.finishMovementGait;
-      if (!state || !owner || !register || !finish)
-        throw new Error('movement gait requires owner, action state and lifecycle ports');
-      state.registrationIds.push(register(owner, step.parameters));
+      const state = requireOperationState(data, step.kind);
+      const owner = this.#movementGaitState(context);
+      owner.movementGaitActionCount++;
+      owner.skillMovementGaitLimit = step.parameters;
+      state.applications++;
       return true;
     }
     if (step.kind === 'overrideBasicAttackMapping') {
       const register =
         step.parameters.priority === 'skill'
           ? context?.registerSkillBasicAttackMapping
-          : this.options.overrideBasicAttackMapping;
+          : (mapping: RegisteredBasicAttackMapping) =>
+              this.ability().overrideBasicAttackMapping(mapping);
       const finish =
         step.parameters.priority === 'skill'
           ? context?.finishSkillBasicAttackMapping
-          : this.options.finishBasicAttackMapping;
-      const state = context?.actionRegistrationState;
-      if (
-        context === undefined ||
-        register === undefined ||
-        finish === undefined ||
-        state === undefined
-      )
+          : (id: number) => this.ability().finishBasicAttackMapping(id);
+      const state = requireOperationState(data, step.kind);
+      if (context === undefined || register === undefined || finish === undefined)
         throw new Error('basic-attack mapping requires action state and lifecycle ports');
       this.#finishAttackMappings(state, finish, step.parameters.clearOffsetTargetSkillIdOnEnd);
       const time = step.parameters.cacheTimeSeconds;
@@ -87,135 +70,114 @@ export class SkillSlotOperationExecutor implements CombatOperationExecutor {
       return true;
     }
     if (step.kind === 'changePlayerActionMode') {
-      const activate = this.options.activatePlayerActionMode;
-      const finish = this.options.finishPlayerActionMode;
-      const state = context?.actionRegistrationState;
-      if (activate === undefined || finish === undefined || state === undefined)
-        throw new Error('native player-action mode requires action state and lifecycle ports');
-      for (const id of state.registrationIds) finish(id);
-      state.registrationIds = [activate(step.parameters.modeId)];
+      const state = requireOperationState(data, step.kind);
+      releaseActionRegistration(state, id => this.ability().finishPlayerActionModeActivation(id));
+      state.registrationId = this.ability().activatePlayerActionMode(step.parameters.modeId);
       return true;
     }
     if (step.kind === 'overrideMultiDashLimit') {
-      const setLimit = this.options.setMultiDashLimit;
-      const state = context?.actionRegistrationState;
-      if (setLimit === undefined || context === undefined || state === undefined)
-        throw new Error('multi-dash limit requires action state and lifecycle ports');
+      const state = requireOperationState(data, step.kind);
+      if (!context) throw new Error('multi-dash limit requires an action context');
       const raw = resolveActionValueOperand(step.parameters.dashCount, context.blackboard);
       const nativeLimit = Math.trunc(raw);
-      setLimit(nativeLimit < 0 ? 0x7fffffff : nativeLimit);
-      state.registrationIds = [0];
+      this.ability().runtimeState.overrideMultiDashLimit =
+        nativeLimit < 0 ? 0x7fffffff : nativeLimit;
+      state.active = true;
       return true;
     }
     if (step.kind === 'changeNativeSkillType') {
-      const change = this.options.changeNativeSkillType;
-      if (change === undefined) throw new Error('native SkillType mutation is unavailable');
-      change(step.parameters.targetSkillKey, step.parameters.nativeSkillType);
+      this.ability().changeNativeSkillType(
+        step.parameters.targetSkillKey,
+        step.parameters.nativeSkillType,
+      );
       return true;
     }
-    if (step.kind !== 'changeSkillSlot') {
-      return context === undefined
-        ? this.options.delegate.execute(step)
-        : this.options.delegate.execute(step, context);
-    }
-    if (step.parameters.lifetime !== undefined) {
-      const replace = this.options.replaceSkillSlot;
-      const finish = this.options.finishSkillSlotReplacement;
-      const state = context?.actionRegistrationState;
-      if (replace === undefined || finish === undefined || state === undefined)
-        throw new Error('skill-slot replacement requires action state and lifecycle ports');
-      const duration = step.parameters.durationSeconds;
-      if (
-        step.parameters.lifetime === 'specificTime' &&
-        (duration === undefined || context === undefined)
-      )
-        throw new Error('timed skill-slot replacement requires duration and action context');
-      for (const id of state.registrationIds) finish(step.parameters.skillSlotKey, id);
-      state.registrationIds = [
-        replace({
-          skillSlotKey: step.parameters.skillSlotKey,
-          targetSkillKey: step.parameters.targetSkillKey,
-          ...(step.parameters.lifetime === 'specificTime' &&
-          duration !== undefined &&
-          context !== undefined
-            ? { durationSeconds: resolveActionValueOperand(duration, context.blackboard) }
-            : {}),
-          ...(step.parameters.revertedSkillKey === undefined
-            ? {}
-            : { revertedSkillKey: step.parameters.revertedSkillKey }),
-          inheritOriginSkillCooldownProgress:
-            step.parameters.inheritOriginSkillCooldownProgress ?? false,
-        }),
-      ];
-    } else {
-      this.options.changeSkillSlot(
-        step.parameters.skillSlotKey,
-        step.parameters.targetSkillKey,
-        step.parameters.inheritOriginSkillCooldownProgress ?? false,
-        step.parameters.cacheTimeSeconds,
+    const {
+      skillSlotKey,
+      targetSkillKey,
+      inheritOriginSkillCooldownProgress = false,
+      cacheTimeSeconds,
+      lifetime,
+      durationSeconds,
+      revertedSkillKey,
+    } = step.parameters;
+    if (lifetime === undefined) {
+      this.ability().skillSlots.change(
+        skillSlotKey,
+        targetSkillKey,
+        inheritOriginSkillCooldownProgress,
+        cacheTimeSeconds,
       );
+      return true;
     }
+    const state = requireOperationState(data, step.kind);
+    let duration: number | undefined;
+    if (lifetime === 'specificTime') {
+      if (durationSeconds === undefined || !context)
+        throw new Error('timed skill-slot replacement requires duration and action context');
+      duration = resolveActionValueOperand(durationSeconds, context.blackboard);
+    }
+    releaseActionRegistration(state, id => this.ability().skillSlots.finish(skillSlotKey, id));
+    state.registrationId = this.ability().skillSlots.replace({
+      skillSlotKey,
+      targetSkillKey,
+      inheritOriginSkillCooldownProgress,
+      ...(duration === undefined ? {} : { durationSeconds: duration }),
+      ...(revertedSkillKey === undefined ? {} : { revertedSkillKey }),
+    });
     return true;
   }
 
-  end(step: ResolvedCombatOperationStep, context?: CombatOperationContext): void {
+  end(
+    step: OperationFor<'skillSlots'>,
+    context?: CombatOperationContext,
+    data?: OperationStepData,
+  ): void {
     if (step.kind === 'limitMovementGait') {
-      const state = context?.actionRegistrationState;
-      const owner = context?.actionOwnerId;
-      const finish = this.options.finishMovementGait;
-      if (!state || !owner || !finish)
-        throw new Error('movement gait requires owner, action state and lifecycle ports');
-      for (const id of state.registrationIds) finish(owner, id);
-      state.registrationIds = [];
+      const state = requireOperationState(data, step.kind);
+      if (state.applications === 0) return;
+      const owner = this.#movementGaitState(context);
+      owner.movementGaitActionCount = Math.max(
+        0,
+        owner.movementGaitActionCount - state.applications,
+      );
+      if (!owner.movementGaitActionCount) owner.skillMovementGaitLimit = null;
+      state.applications = 0;
       return;
     }
     if (step.kind === 'overrideBasicAttackMapping') {
-      const state = context?.actionRegistrationState;
+      const state = requireOperationState(data, step.kind);
       const finish =
         step.parameters.priority === 'skill'
           ? context?.finishSkillBasicAttackMapping
-          : this.options.finishBasicAttackMapping;
-      if (state === undefined || finish === undefined)
+          : (id: number) => this.ability().finishBasicAttackMapping(id);
+      if (finish === undefined)
         throw new Error('basic-attack mapping requires action state and lifecycle ports');
       this.#finishAttackMappings(state, finish, step.parameters.clearOffsetTargetSkillIdOnEnd);
       return;
     }
-    if (step.kind === 'changeSkillSlot') {
-      if (step.parameters.lifetime === 'finishByAction') {
-        const state = context?.actionRegistrationState;
-        const finish = this.options.finishSkillSlotReplacement;
-        if (state === undefined || finish === undefined)
-          throw new Error('skill-slot replacement requires action state and lifecycle ports');
-        for (const id of state.registrationIds) finish(step.parameters.skillSlotKey, id);
-        state.registrationIds = [];
-      }
+    if (step.kind === 'changeSkillSlot' && step.parameters.lifetime === 'finishByAction') {
+      releaseActionRegistration(requireOperationState(data, step.kind), id =>
+        this.ability().skillSlots.finish(step.parameters.skillSlotKey, id),
+      );
       return;
     }
     if (step.kind === 'changePlayerActionMode') {
-      const state = context?.actionRegistrationState;
-      const finish = this.options.finishPlayerActionMode;
-      if (state === undefined || finish === undefined)
-        throw new Error('native player-action mode requires action state and lifecycle ports');
-      for (const id of state.registrationIds) finish(id);
-      state.registrationIds = [];
+      releaseActionRegistration(requireOperationState(data, step.kind), id =>
+        this.ability().finishPlayerActionModeActivation(id),
+      );
       return;
     }
     if (step.kind === 'overrideMultiDashLimit') {
-      const state = context?.actionRegistrationState;
-      const setLimit = this.options.setMultiDashLimit;
-      if (state === undefined || setLimit === undefined)
-        throw new Error('multi-dash limit requires action state and lifecycle ports');
-      if (state.registrationIds.length > 0) setLimit(null);
-      state.registrationIds = [];
-      return;
+      const state = requireOperationState(data, step.kind);
+      if (state.active) this.ability().runtimeState.overrideMultiDashLimit = null;
+      state.active = false;
     }
-    this.options.delegate.end?.(step, context);
   }
 
-  evaluate(condition: CompiledCondition, context?: CombatOperationContext): boolean {
-    return context === undefined
-      ? this.options.delegate.evaluate(condition)
-      : this.options.delegate.evaluate(condition, context);
+  #movementGaitState(context?: CombatOperationContext) {
+    if (!context?.actionOwnerId) throw new Error('movement gait requires an action owner');
+    return this.ability(context.actionOwnerId).runtimeState;
   }
 
   #finishAttackMappings(
@@ -224,12 +186,9 @@ export class SkillSlotOperationExecutor implements CombatOperationExecutor {
     clearOffsetTarget: boolean | undefined,
   ): void {
     if (state.registrationIds.length === 0) return;
-    for (const id of state.registrationIds) finish(id);
+    const ids = state.registrationIds;
     state.registrationIds = [];
-    if (clearOffsetTarget) {
-      if (!this.options.clearOffsetTargetSkillId)
-        throw new Error('missing attack offset target cleanup');
-      this.options.clearOffsetTargetSkillId();
-    }
+    for (const id of ids) finish(id);
+    if (clearOffsetTarget) this.ability().runtimeState.comboOffsetTargetSkillKey = null;
   }
 }

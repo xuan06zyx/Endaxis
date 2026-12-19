@@ -1,3 +1,4 @@
+import { createTestTrack } from '../../../core/project/fixtures/track';
 import { operatorOwner } from '../../../core/project/scenarioMarkers';
 import { firstScenarioEnemy } from '../../../core/project/level';
 import { expect, it } from 'vitest';
@@ -7,7 +8,7 @@ import { gameDataRepository } from '../../../data/gameDataRepository';
 import { skillSettings } from '../../../data/combat/skillSettings';
 import { ScenarioSimulationService } from '../scenarioSimulationService';
 import { createEditorSimulationService } from '../testSupport/editorSimulationService';
-import { spDisplayPoints } from '../../../ui/timeline/results/resourceCurveDisplay';
+import { resourceDisplayPoints } from '../../../ui/timeline/results/resourceCurveDisplay';
 
 const resources = {
   sharedSpGain: { baseGainEfficiency: 1 },
@@ -126,7 +127,7 @@ it('正式编辑器装配从导出SkillSetting读取技力恢复暂停', async (
   expect(firstRecovery?.frame).toBe(19);
   const facts = result.resourceCurves.sp.points;
   const originalFacts = JSON.stringify(facts);
-  const drawing = spDisplayPoints(facts, -scenario.battle.prepFrames, 80);
+  const drawing = resourceDisplayPoints(facts, -scenario.battle.prepFrames, 80);
   const deducted = facts.find(p => p.frame === 3 && p.source !== 'autoRecovery');
   expect(deducted).toBeDefined();
   expect(drawing).toContainEqual({ frame: 18, value: deducted!.value });
@@ -1147,20 +1148,7 @@ function track(slug: string, casts: readonly (readonly [string, string, number])
     if (!skill) throw new Error(`missing fixture skill '${slug}/${selection}'`);
     return skill;
   };
-  return {
-    id: slug,
-    operator: {
-      operatorSlug: slug,
-      level: 90,
-      promoted: true,
-      potential: 0,
-      trustLevel: 4,
-      skillLevels: { basicAttack: 12, battleSkill: 12, comboSkill: 12, ultimate: 12 },
-      talentStates: {},
-    },
-    weapon: null,
-    gears: { armor: null, gloves: null, accessory1: null, accessory2: null },
-    initialState: { ultimateEnergy: 0 },
+  return createTestTrack(slug, slug, {
     skillCasts: casts.map(([skillGroupKey, skillKey, startFrame]) => ({
       id: `${slug}:${skillKey}`,
       source: {
@@ -1170,7 +1158,7 @@ function track(slug: string, casts: readonly (readonly [string, string, number])
       },
       placement: { startFrame },
     })),
-  };
+  });
 }
 
 // 用一组真实资源验证接续窗口接入；其他段数不重复验证相同调度规则。

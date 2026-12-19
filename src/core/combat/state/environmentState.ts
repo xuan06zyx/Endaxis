@@ -17,6 +17,7 @@ import type { BuffInstanceState, BuffContainerState } from './instanceState';
 import type {
   BuffReference,
   CombatObjectRef,
+  EquipmentContributionSource,
   AbilityOriginPayload,
   CombatSkillCastInfo,
   SharedSpGainModifierState,
@@ -351,6 +352,7 @@ export interface SharedCombatEnvironmentState {
 
 /** 一个敌人独占的可变状态；队伍资源和随机流不属于此处。 */
 export interface CombatEnemyState {
+  lifecycle?: EnemyLifecycleState;
   readonly buffs: BuffContainerState<string> | null;
   readonly timedMarkers: TimedMarkerState;
 }
@@ -384,7 +386,6 @@ export interface EnemyEnvironmentState extends CombatEnemyState {
     readonly maxHealth: number;
     readonly maxPoise: number;
   };
-  lifecycle?: EnemyLifecycleState;
   readonly vitals: CombatVitalsState;
   readonly buffs: BuffContainerState<string>;
   readonly knockDown: OrdinaryKnockDownState | null;
@@ -407,6 +408,20 @@ export interface CombatInputRuntimeState {
     stopped: boolean;
   };
   readonly groups: SkillInputGroupRuntimeState[];
+}
+
+export function createCombatInputState(
+  groups: readonly { readonly anchorCastId: string }[],
+): CombatInputRuntimeState {
+  return {
+    continuation: { nextIndex: 1, previous: null, stopped: false },
+    groups: groups.map(({ anchorCastId }) => ({
+      anchorCastId,
+      nextIndex: 0,
+      previous: null,
+      stopped: false,
+    })),
+  };
 }
 
 /** 闪避输入及人工极限闪避成功事实当前消费到的位置。 */
@@ -472,10 +487,18 @@ export function createTyphoeaArcheryState(): TyphoeaArcheryState {
   };
 }
 
+/** 非施法来源。配装记录原贡献及处理器，避免由显示用的动作 ID 反推。 */
+export type ReactiveActionOrigin =
+  | 'operator'
+  | 'comboCondition'
+  | 'enemyBirth'
+  | 'scene'
+  | { readonly source: EquipmentContributionSource; readonly handlerKey: string };
+
 export interface CombatSharedState {
   readonly typhoeaArcherySelection: TyphoeaArcheryState;
   /** 已登记的非施法动作来源。宿主结束后，其创建的 Buff 仍可依此恢复执行绑定。 */
-  readonly reactiveOperationSources: Map<string, Set<string>>;
+  readonly reactiveOperationSources: Map<string, Map<string, ReactiveActionOrigin>>;
   readonly clock: CombatClockState;
   readonly resources: CombatResourceState;
   /** 原生 PlayerController 的连续闪避窗口；切人不会重置。 */
@@ -532,13 +555,15 @@ export interface ScheduledSkillInput extends CombatSkillInput {
 }
 
 /** 时间轴提交给中心状态机的闪避操作；成功事实与 Dash 输入分开排序。 */
+export interface DashInput {
+  readonly kind: 'dash';
+  readonly dodgeId: string;
+  readonly operatorId: string;
+  readonly direction: 'forward' | 'backward';
+}
+
 export type DodgeInput =
-  | {
-      readonly kind: 'dash';
-      readonly dodgeId: string;
-      readonly operatorId: string;
-      readonly direction: 'forward' | 'backward';
-    }
+  | DashInput
   | {
       readonly kind: 'perfectDodgeSuccess';
       readonly dodgeId: string;

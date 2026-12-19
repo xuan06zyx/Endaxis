@@ -1,8 +1,10 @@
+import { BUFF_STACKING_TYPES } from '../../../packages/game-data-contract/src/buffs';
+import { createTestTrack } from './fixtures/track';
 import { operatorOwner } from './scenarioMarkers';
 import { firstScenarioEnemy, levelEnemies } from './level';
 import { skillFixture } from '../../test/skillFixture';
 import { describe, expect, it } from 'vitest';
-import { createEmptyProject, createEmptyScenario } from './createProject';
+import { createEmptyProject } from './createProject';
 import {
   inspectProjectInput,
   parseProjectDocument,
@@ -109,22 +111,7 @@ it('旧存档的敌人 edited 字段不参与校验，新存档不再生成该�
 });
 
 function createTrack(): TrackDocument {
-  return {
-    id: 'track:0',
-    operator: {
-      operatorSlug: 'perlica',
-      level: 90,
-      promoted: true,
-      potential: 0,
-      trustLevel: 4,
-      skillLevels: {},
-      talentStates: {},
-    },
-    weapon: null,
-    gears: { armor: null, gloves: null, accessory1: null, accessory2: null },
-    initialState: { ultimateEnergy: 0 },
-    skillCasts: [],
-  };
+  return createTestTrack('track:0', 'perlica', { operator: { skillLevels: {} } });
 }
 
 it('独立技能图的自定义覆盖按自身节点校验，保存时不展开动作树', () => {
@@ -221,6 +208,18 @@ it('preserves infinite curve tangents through text and parsed JSON without mutat
 });
 
 describe('current project document', () => {
+  it('accepts a preset mode only as a string, even when the array coerces to a valid name', () => {
+    const project = createEmptyProject({ createdWith: 'test' });
+    const preset = { mode: 'custom' as const, customByTrackId: {} };
+    project.scenarios[0]!.editor.initialUltimateEnergyPreset = preset;
+    expect(validateProjectDocument(project).ok).toBe(true);
+    Object.assign(preset, { mode: ['custom'] });
+    expect(validateProjectDocument(project)).toMatchObject({
+      ok: false,
+      issues: [{ path: '$.scenarios[0].editor.initialUltimateEnergyPreset.mode' }],
+    });
+  });
+
   it('preserves creation time when saving and rejects invalid dates', () => {
     const project = createEmptyProject({
       createdWith: 'test',
@@ -336,55 +335,6 @@ describe('current project document', () => {
     }
   });
 
-  it('persists inheritance time and optional-to-resolve source without a runtime snapshot', () => {
-    const project = createEmptyProject({
-      createdWith: 'test',
-    });
-    const source = project.scenarios[0]!;
-    source.markers.push({ kind: 'cycleBoundary' as const, id: 'boundary:1', frame: 900 });
-    const inherited = createEmptyScenario('scenario:2', 'Inherited');
-    inherited.inheritance = {
-      sourceScenarioId: source.id,
-      frame: 900,
-    };
-    project.scenarios.push(inherited);
-
-    const parsed = parseProjectDocument(serializeProjectDocument(project));
-
-    expect(parsed).toEqual({ ok: true, value: project });
-  });
-
-  it('allows dangling and cyclic navigation sources but rejects invalid inheritance frames', () => {
-    const project = createEmptyProject({
-      createdWith: 'test',
-    });
-    const first = project.scenarios[0]!;
-    first.markers.push({ kind: 'cycleBoundary' as const, id: 'boundary:1', frame: 300 });
-    const second = createEmptyScenario('scenario:2', 'Second');
-    second.markers.push({ kind: 'cycleBoundary' as const, id: 'boundary:2', frame: 600 });
-    first.inheritance = { sourceScenarioId: second.id, frame: 600 };
-    second.inheritance = { sourceScenarioId: first.id, frame: 900 };
-    project.scenarios.push(second);
-
-    expect(validateProjectDocument(project).ok).toBe(true);
-    second.inheritance.sourceScenarioId = 'missing';
-    expect(validateProjectDocument(project).ok).toBe(true);
-    second.inheritance.frame = 0.5;
-    const result = validateProjectDocument(project);
-
-    expect(result.ok).toBe(false);
-    if (!result.ok) {
-      expect(result.issues).toEqual(
-        expect.arrayContaining([
-          {
-            path: '$.scenarios[1].inheritance.frame',
-            message: expect.any(String),
-          },
-        ]),
-      );
-    }
-  });
-
   it('rejects malformed values across loadout instances, battle, enemy, and editor state', () => {
     const project = createEmptyProject({
       createdWith: 'test',
@@ -393,6 +343,8 @@ describe('current project document', () => {
     scenario.tracks[0] = createTrack();
 
     const malformed = JSON.parse(JSON.stringify(project));
+    malformed.scenarios[0].battle.durationFrames = 900;
+    malformed.scenarios[0].battle.simulationRange = { endFrame: 901 };
     malformed.scenarios[0].tracks[0].operator.promoted = 'yes';
     malformed.scenarios[0].level.enemy.enemy.rank = 'advanced';
     malformed.scenarios[0].level.enemy.enemy.editable.finisherMultiplier = 'one';
@@ -422,6 +374,10 @@ describe('current project document', () => {
     if (!result.ok) {
       expect(result.issues).toEqual(
         expect.arrayContaining([
+          {
+            path: '$.scenarios[0].battle.simulationRange.endFrame',
+            message: 'must not exceed battle duration',
+          },
           {
             path: '$.scenarios[0].tracks[0].operator.promoted',
             message: 'expected a boolean',
@@ -459,13 +415,27 @@ describe('current project document', () => {
             message: 'expected exactly four weights',
           },
           {
-            path: '$.scenarios[0].globalConfig.customBuff',
-            message: "$.scenarios[0].globalConfig.customBuff.stackingType: unknown value 'invalid'",
+            path: '$.scenarios[0].globalConfig.customBuff.stackingType',
+            message: `expected one of ${BUFF_STACKING_TYPES.join(', ')}`,
           },
         ]),
       );
     }
   });
+
+  it.each(['enemy', 'enemy:a', 'enemy:', 'ability-entity:1', 'god-entity'])(
+    '轨道 ID 不能占用其他战斗实体的身份 %s',
+    id => {
+      const project = createEmptyProject({ createdWith: 'test' });
+      project.scenarios[0]!.tracks[0] = { ...createTrack(), id };
+      const result = validateProjectDocument(project);
+      expect(result.ok).toBe(false);
+      if (!result.ok)
+        expect(result.issues).toContainEqual(
+          expect.objectContaining({ path: expect.stringContaining('tracks[0].id') }),
+        );
+    },
+  );
 
   it('rejects duplicate track ids across tracks', () => {
     const project = createEmptyProject({

@@ -1,10 +1,11 @@
+import { createTestTrack } from '../../../core/project/fixtures/track';
 import { expect, it } from 'vitest';
 import { CombatReceiptCollector } from '../../../core/combat/receipt/combatReceipt';
 import { CombatObjectOrigins } from '../../../core/projection/combatObjectOrigins';
 import { createEmptyScenario } from '../../../core/project/createProject';
 import { createCombatObjectIconResolver } from './combatObjectIcons';
 import { capturePublishedOperatorMetadata } from './publishedOperatorMetadata';
-import { capturePublishedEquipmentSources } from './publishedBuffSource';
+import { capturePublishedEquipmentSources, createCombatSources } from './publishedBuffSource';
 import { arcane } from '../../../data/operators/arcane.generated';
 
 it.each([
@@ -22,7 +23,7 @@ it.each([
     data: { instanceId: 1, buffId, icon: 'endaxis:icons/icon_attack_funnel' },
   });
   const q = new CombatObjectOrigins(c.entries);
-  const icon = createCombatObjectIconResolver(c.entries, undefined, new Map(), new Map());
+  const icon = createCombatObjectIconResolver(c.entries, createCombatSources(undefined, new Map()));
   expect(icon(q.get({ kind: 'buff', ownerId: 'enemy', instanceId: 1 }), 0)).toBe(expected);
   expect(icon(q.get({ kind: 'receipt', sequence: 0 }), 0)).toBe(expected);
 });
@@ -52,7 +53,7 @@ it('uses exact Buff instance icons at the hit boundary and reuses them for consu
     data: { instanceId: 1, icon: 'endaxis:icons/icon_attack_funnel' },
   });
   const q = new CombatObjectOrigins(c.entries);
-  const icon = createCombatObjectIconResolver(c.entries, undefined, new Map(), new Map());
+  const icon = createCombatObjectIconResolver(c.entries, createCombatSources(undefined, new Map()));
   expect(icon(q.get({ kind: 'buff', ownerId: 'a', instanceId: 1 }), 2)).toBe(
     '/icons/icon_attack_sword.webp',
   );
@@ -65,20 +66,13 @@ it('uses exact Buff instance icons at the hit boundary and reuses them for consu
 
 it('uses published operator, skill and weapon identities, including the timeline weapon Buff precedence', () => {
   const scenario = createEmptyScenario('test', 'test');
-  scenario.tracks[0] = {
-    id: 'track',
+  scenario.tracks[0] = createTestTrack('track', 'arcane', {
     operator: {
-      operatorSlug: 'arcane',
       level: 1,
       promoted: false,
-      potential: 0,
       trustLevel: 0,
       skillLevels: { basicAttack: 1, battleSkill: 1, comboSkill: 1, ultimate: 1 },
-      talentStates: {},
     },
-    weapon: null,
-    gears: { armor: null, gloves: null, accessory1: null, accessory2: null },
-    initialState: { ultimateEnergy: 0 },
     skillCasts: [
       {
         id: 'cast',
@@ -90,7 +84,7 @@ it('uses published operator, skill and weapon identities, including the timeline
         placement: { startFrame: 0 },
       },
     ],
-  };
+  });
   const operators = capturePublishedOperatorMetadata(scenario, { getOperator: () => arcane }, [
     { operatorId: 'track', attributes: { strength: 0, agility: 0, intellect: 10, will: 20 } },
   ]);
@@ -139,11 +133,12 @@ it('uses published operator, skill and weapon identities, including the timeline
   const q = new CombatObjectOrigins(c.entries);
   const icon = createCombatObjectIconResolver(
     c.entries,
-    scenario,
-    operators,
-    capturePublishedEquipmentSources([{ slug: 'item', icon: 'endaxis:weapons/default' }]),
-    new Map(),
-    new Map([['suit_fixture', '/set.webp']]),
+    createCombatSources(scenario, operators, {
+      weapons: capturePublishedEquipmentSources([
+        { slug: 'item', icon: 'endaxis:weapons/default' },
+      ]),
+      gearSetIcons: new Map([['suit_fixture', '/set.webp']]),
+    }),
   );
   expect(icon(q.get({ kind: 'operator', operatorId: 'track' }), 0)).toBe(
     '/operators/arcane/avatar.webp',

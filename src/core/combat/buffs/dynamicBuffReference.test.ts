@@ -1,9 +1,9 @@
+import { TestBuffTarget } from './buffTestFixtures';
 import { numberInput, stringInput } from '../../../test/compiledGraphInputs';
 import { describe, expect, it, vi } from 'vitest';
 import { ActionBlackboard } from '../actions/actionBlackboard';
 import { resolveDirectActionTargets } from '../abilities/targetContextOperationExecutor';
 import { BuffOperationExecutor, type BuffApplicationRequest } from './buffOperationExecutor';
-import { CombatBuffContainer } from './combatBuffs';
 import { CombatAttributeSet } from '../attributes/combatAttributes';
 import { validateActionGraphActions } from '../../game-data/validation/actionPrograms';
 
@@ -16,10 +16,9 @@ const step = {
 } as const;
 
 function fixture(blackboard: ActionBlackboard) {
-  const container = new CombatBuffContainer<string>('enemy', new CombatAttributeSet<string>());
+  const container = new TestBuffTarget<string>('enemy', new CombatAttributeSet<string>());
   const requests: BuffApplicationRequest[] = [];
   const definition = { stackingType: 'unlimited' } as const;
-  const delegate = { execute: vi.fn(() => false), evaluate: () => false };
   const lookup = vi.fn((id: string) => (['first', 'second'].includes(id) ? definition : undefined));
   const target = Object.assign(container, {
     apply: (request: BuffApplicationRequest) => {
@@ -31,7 +30,6 @@ function fixture(blackboard: ActionBlackboard) {
   return {
     requests,
     lookup,
-    delegate,
     executor: new BuffOperationExecutor({
       sourceId: 'caster',
       queryTargets: (query, context) =>
@@ -41,7 +39,6 @@ function fixture(blackboard: ActionBlackboard) {
       resolveEventTarget: () => target,
       resolveTarget: () => target,
       resolveBuffDefinition: lookup,
-      delegate,
     }),
   };
 }
@@ -77,12 +74,11 @@ describe('动态 Buff 引用复用公共施加管线', () => {
     '缺失、类型错误、空值或目录缺失 %s 时不调用施加或旧执行器',
     value => {
       const blackboard = new ActionBlackboard(value === undefined ? {} : { child: value });
-      const { executor, requests, delegate } = fixture(blackboard);
+      const { executor, requests } = fixture(blackboard);
       expect(() => executor.execute(step, { blackboard, actionSourceId: 'caster' })).toThrow(
         /Buff ID/,
       );
       expect(requests).toEqual([]);
-      expect(delegate.execute).not.toHaveBeenCalled();
     },
   );
 
@@ -130,16 +126,9 @@ describe('动态 Buff 引用复用公共施加管线', () => {
           ? [{ kind: 'enemy', enemyId: 'enemy' }]
           : (resolveDirectActionTargets(query, context, 'caster') ?? []),
       resolveEventTarget: () =>
-        new CombatBuffContainer<string>('enemy', new CombatAttributeSet<string>()),
-      resolveTarget: () =>
-        new CombatBuffContainer<string>('enemy', new CombatAttributeSet<string>()),
+        new TestBuffTarget<string>('enemy', new CombatAttributeSet<string>()),
+      resolveTarget: () => new TestBuffTarget<string>('enemy', new CombatAttributeSet<string>()),
       resolveBuffDefinition: () => ({ stackingType: 'unlimited' }),
-      delegate: {
-        execute: () => {
-          throw new Error('不应回退');
-        },
-        evaluate: () => false,
-      },
     });
     for (const buffId of [step.parameters.buffs[0]!.buffId, 'first']) {
       expect(() =>

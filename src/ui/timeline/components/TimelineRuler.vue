@@ -1,8 +1,11 @@
 <script setup lang="ts">
+import type { TimelineViewport } from '../useTimelineViewport';
+import { useTimelineEditorAccess } from '@/ui/timeline/timelineEditorAccess';
 /**
  * 时间轴的实际战斗时间标尺与准备区边界。
  */
-import { computed, nextTick, onScopeDispose, ref } from 'vue';
+import { computed, nextTick, ref } from 'vue';
+import { usePointerDrag } from '../../interaction/usePointerDrag';
 import { EaButton, EaNumberInput } from '@/design-system';
 import { useInteractionSession } from '../../interaction/interactionSessionContext';
 import { usePopoverInteractionBoundary } from '../../interaction/usePopoverInteractionBoundary';
@@ -11,33 +14,31 @@ import { MAX_BATTLE_DURATION_FRAMES, PROJECT_FPS } from '../../../core/project/s
 import { frameToTimelinePx, timelinePxToFrame, timelineTotalWidth } from '../timelineGeometry';
 import {
   projectTimelineOperationMarkers,
+  type TimelineOperation,
   type OperationKeycapMode,
 } from '../timelineOperationMarkers';
 import { projectTimelineRulerTicks } from '../timelineRulerTicks';
+
+const { scenarioReadOnly } = useTimelineEditorAccess();
 const interactionSession = useInteractionSession();
 
 const MIN_BATTLE_DURATION_FRAMES = PROJECT_FPS * 30;
 
 const props = defineProps<{
-  prepReadOnly?: boolean;
   prepFrames: number;
   durationFrames: number;
-  cursorFrame: number;
   pxPerFrame: number;
   snapFrames: number;
-  operations: Parameters<typeof projectTimelineOperationMarkers>[0];
+  operations: readonly TimelineOperation[];
   flash?: { id: string; sequence: number };
   keycapMode: OperationKeycapMode;
-  visibleLeftPx: number;
-  visibleWidthPx: number;
-  prepEndFrame?: number;
+  viewport: TimelineViewport;
 
   prepExpanded: boolean;
 }>();
 
 const emit = defineEmits<{
   seek: [frame: number];
-  resizeHistory: [event: PointerEvent];
   setPrepFrames: [frames: number];
   setDurationFrames: [frames: number];
 }>();
@@ -52,7 +53,7 @@ usePopoverInteractionBoundary(
 );
 const durationDraftSeconds = ref<number>();
 const durationInput = ref<{ focus: (options?: FocusOptions) => void } | null>(null);
-let stopResize: (() => void) | null = null;
+const resize = usePointerDrag('ruler-resize', interactionSession);
 const activePrepFrames = computed(() => prepPreview.value ?? props.prepFrames);
 const activeDurationFrames = computed(() => durationPreview.value ?? props.durationFrames);
 const totalWidth = computed(() =>
@@ -61,29 +62,21 @@ const totalWidth = computed(() =>
     activeDurationFrames.value,
     props.pxPerFrame,
     props.prepExpanded,
-    props.prepEndFrame,
   ),
 );
 const prepWidth = computed(() =>
-  frameToTimelinePx(
-    props.prepEndFrame ?? 0,
-    activePrepFrames.value,
-    props.pxPerFrame,
-    props.prepExpanded,
-    props.prepEndFrame,
-  ),
+  frameToTimelinePx(0, activePrepFrames.value, props.pxPerFrame, props.prepExpanded),
 );
 const ticks = computed(() =>
   projectTimelineRulerTicks({
     prepFrames: activePrepFrames.value,
     durationFrames: activeDurationFrames.value,
     pxPerFrame: props.pxPerFrame,
-    visibleLeftPx: props.visibleLeftPx,
-    visibleWidthPx: props.visibleWidthPx,
-    // 父组件每 256px 更新一次可见窗口，缓冲区覆盖窗口边缘的刻度。
+    visibleLeftPx: props.viewport.rulerLeftPx,
+    visibleWidthPx: props.viewport.widthPx,
+    // 刻度与状态条按相同的步长更新，缓冲区覆盖窗口边缘。
     bufferPx: 400,
     prepExpanded: props.prepExpanded,
-    prepEndFrame: props.prepEndFrame,
   }),
 );
 const operationMarkers = computed(() =>
@@ -92,7 +85,6 @@ const operationMarkers = computed(() =>
     activePrepFrames.value,
     props.pxPerFrame,
     props.prepExpanded,
-    props.prepEndFrame,
     props.keycapMode,
   ),
 );
@@ -103,19 +95,12 @@ function snapFrame(frame: number): number {
 }
 
 function beginResize(kind: 'prep' | 'duration', event: PointerEvent): void {
-  if (kind === 'prep' && props.prepReadOnly) {
-    emit('resizeHistory', event);
-    return;
-  }
-  if (event.button !== 0) return;
+  if (scenarioReadOnly.value || event.button !== 0) return;
   if (kind === 'prep' && !props.prepExpanded) return;
   event.preventDefault();
   event.stopPropagation();
-  const lease = interactionSession.tryStart('ruler-resize', () => stopResize?.());
-  if (lease === null) return;
   const ruler = (event.currentTarget as HTMLElement).closest('.ruler-content') as HTMLElement;
   const move = (moveEvent: PointerEvent) => {
-    if (moveEvent.pointerId !== event.pointerId) return;
     const localPx = moveEvent.clientX - ruler.getBoundingClientRect().left;
     if (kind === 'prep') {
       prepPreview.value = Math.max(0, snapFrame(localPx / props.pxPerFrame));
@@ -130,40 +115,21 @@ function beginResize(kind: 'prep' | 'duration', event: PointerEvent): void {
               activePrepFrames.value,
               props.pxPerFrame,
               props.prepExpanded,
-              props.prepEndFrame,
             ),
           ),
         ),
       );
     }
   };
-  const cleanup = () => {
-    lease.release();
-    window.removeEventListener('pointermove', move);
-    window.removeEventListener('pointerup', finish);
-    window.removeEventListener('pointercancel', cancel);
-    stopResize = null;
-  };
-  const finish = (finishEvent: PointerEvent) => {
-    if (finishEvent.pointerId !== event.pointerId) return;
+  resize.begin(event, move, release => {
     const prep = prepPreview.value;
     const duration = durationPreview.value;
     prepPreview.value = null;
     durationPreview.value = null;
-    cleanup();
+    if (!release) return;
     if (kind === 'prep' && prep !== null) emit('setPrepFrames', prep);
     if (kind === 'duration' && duration !== null) emit('setDurationFrames', duration);
-  };
-  const cancel = (cancelEvent?: PointerEvent) => {
-    if (cancelEvent !== undefined && cancelEvent.pointerId !== event.pointerId) return;
-    prepPreview.value = null;
-    durationPreview.value = null;
-    cleanup();
-  };
-  stopResize = cancel;
-  window.addEventListener('pointermove', move);
-  window.addEventListener('pointerup', finish);
-  window.addEventListener('pointercancel', cancel);
+  });
 }
 
 function openDurationEditor(): void {
@@ -185,18 +151,10 @@ function closeDurationEditor(): void {
   durationEditorOpen.value = false;
 }
 
-onScopeDispose(() => stopResize?.());
-
 function seek(event: MouseEvent): void {
   const element = event.currentTarget as HTMLElement;
   const px = event.clientX - element.getBoundingClientRect().left;
-  const actualFrame = timelinePxToFrame(
-    px,
-    props.prepFrames,
-    props.pxPerFrame,
-    props.prepExpanded,
-    props.prepEndFrame,
-  );
+  const actualFrame = timelinePxToFrame(px, props.prepFrames, props.pxPerFrame, props.prepExpanded);
   emit(
     'seek',
     Math.max(-props.prepFrames, Math.min(props.durationFrames, Math.round(actualFrame))),
@@ -205,14 +163,13 @@ function seek(event: MouseEvent): void {
 </script>
 
 <template>
-  <div class="ruler-viewport">
+  <div class="ruler-viewport" :class="{ 'is-read-only': scenarioReadOnly }">
     <div class="ruler-content" :style="{ width: `${totalWidth}px` }" @click="seek">
       <div class="prep-zone" :style="{ width: `${prepWidth}px` }"></div>
       <div
         class="operation-layer"
         :style="{
-          clipPath:
-            !prepExpanded && prepFrames + (prepEndFrame ?? 0) > 0 ? 'inset(0 0 0 18px)' : undefined,
+          clipPath: !prepExpanded && prepFrames > 0 ? 'inset(0 0 0 18px)' : undefined,
         }"
       >
         <span
@@ -246,11 +203,11 @@ function seek(event: MouseEvent): void {
         <span v-if="tick.label" class="tick-label">{{ tick.label }}</span>
       </span>
       <span
-        v-if="prepFrames + (prepEndFrame ?? 0) > 0 && (!prepExpanded || prepWidth >= 28)"
+        v-if="prepFrames > 0 && (!prepExpanded || prepWidth >= 28)"
         class="axis-boundary axis-boundary--prep"
         :class="{ 'is-prep-collapsed': !prepExpanded }"
         :style="{ left: `${prepWidth}px` }"
-        :title="t(prepReadOnly ? 'inheritance.boundary' : 'timelineGrid.prep.setDurationTitle')"
+        :title="t('timelineGrid.prep.setDurationTitle')"
         @pointerdown="beginResize('prep', $event)"
         @click.stop
       ></span>
@@ -267,6 +224,7 @@ function seek(event: MouseEvent): void {
           type="button"
           :title="t('timelineGrid.battle.setDurationTitle')"
           @pointerdown.stop
+          :disabled="scenarioReadOnly"
           @click.stop="openDurationEditor"
         >
           <svg
@@ -298,7 +256,7 @@ function seek(event: MouseEvent): void {
           v-model="durationDraftSeconds"
           compact
           :min="30"
-          :max="600"
+          :max="MAX_BATTLE_DURATION_FRAMES / PROJECT_FPS"
           :step="1"
           :aria-label="t('timelineGrid.battle.setDurationTitle')"
           @blur="applyDurationDraft"
@@ -310,6 +268,10 @@ function seek(event: MouseEvent): void {
 </template>
 
 <style scoped>
+.is-read-only .axis-boundary {
+  cursor: default;
+}
+
 .ruler-viewport {
   width: 100%;
   height: 60px;
@@ -531,7 +493,10 @@ function seek(event: MouseEvent): void {
   transition: color 0.12s ease;
 }
 
-.axis-boundary--end button:hover {
+.axis-boundary--end button:disabled {
+  cursor: default;
+}
+.axis-boundary--end button:hover:not(:disabled) {
   color: var(--ea-gold);
 }
 
@@ -566,5 +531,40 @@ function seek(event: MouseEvent): void {
   z-index: 50;
   top: 6px;
   transform: translateX(-100%);
+}
+
+html[data-theme='light'] .key-cap {
+  box-shadow: none;
+  opacity: 1;
+}
+
+html[data-theme='light'] .key-cap--combo {
+  border-color: var(--ea-gold-line);
+  background: var(--ea-gold-fill);
+  color: var(--ea-gold-ink);
+}
+
+html[data-theme='light'] .key-cap--combo.is-perfect {
+  --keycap-peak-brightness: 0.9;
+  box-shadow: 0 0 0 1px var(--ea-gold-line);
+}
+
+html[data-theme='light'] .key-cap--switch {
+  border-color: color-mix(in srgb, var(--ea-purple) 55%, var(--ea-border));
+  background: color-mix(in srgb, var(--ea-purple) 9%, var(--ea-workbench-panel));
+  color: var(--ea-purple);
+}
+
+html[data-theme='light'] .tick--minor .tick-label {
+  color: var(--ea-fg-muted);
+}
+
+html[data-theme='light'] .axis-boundary--end::before {
+  background: var(--ea-info);
+}
+
+html[data-theme='light'] .axis-boundary b {
+  color: var(--ea-info);
+  text-shadow: none;
 }
 </style>

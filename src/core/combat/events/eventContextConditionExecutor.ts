@@ -1,9 +1,6 @@
-import { GameplayTagRegistry } from '../tags/gameplayTags';
-import type {
-  GameplayTag,
-  GameplayTagMatchType,
-} from '../../../../packages/game-data-contract/src/gameplayTags';
-import type { ResolvedCombatOperationStep } from '../../compiler/combatProgram';
+import type { ConditionFor, ConditionHandler } from '../actions/combatOperationDispatch';
+import type { OperationFor } from '../../compiler/combatProgram';
+import { queryGameplayTags, type GameplayTag } from '../tags/gameplayTags';
 import type { CompiledCondition } from '../../compiler/compiledGraphData.ts';
 import {
   singleTargetList,
@@ -11,8 +8,13 @@ import {
   runtimeTargetEntityId,
   runtimeTargetFromEntityId,
 } from '../../game-data/logicalAbilityEntity';
-import type { DamageType, SkillType, SkillDefinition } from '../../game-data/operatorDefinition';
-import { readRequiredActionNumber } from '../actions/actionBlackboard';
+import type {
+  DamageType,
+  SkillType,
+  SkillDefinition,
+  DamageTag,
+} from '../../game-data/operatorDefinition';
+import { readRequiredActionNumber, resolveActionValueOperand } from '../actions/actionBlackboard';
 import {
   abilityEventSkillCastInfo,
   buffAbilityEvent,
@@ -21,46 +23,32 @@ import {
   damageAbilityEvent,
   healAbilityEvent,
   inflictionAbilityEvent,
+  killAbilityEvent,
   physicalAbilityEvent,
   skillAbilityEvent,
   spellBurstAbilityEvent,
   spGainAbilityEvent,
 } from './combatAbilityEvent';
-/**
- * 求值依赖当前事件负载的条件。
- *
- * 该执行器只读取当前调用的事件或伤害、治疗、失衡修正临时上下文，不持有事件实例。
- * 技能临时监听器、常驻监听器与同步伤害条件共用；普通技能步骤误用事件条件时会明确失败。
- */
-import type { DamageTag } from '../../game-data/operatorDefinition';
-import { compareCombatNumbers } from '../../math/combatNumbers.ts';
-import { resolveActionValueOperand } from '../actions/actionBlackboard';
+import { compareCombatNumbers } from '../../math/combatNumbers';
 import { NATIVE_ELEMENT_VALUES, spellBurstElement } from '../infliction/elementalInfliction';
-import type { CombatOperationContext, CombatOperationExecutor } from '../skills/skillRuntime';
-import type { GameplayTagQueryType } from '../tags/gameplayTags';
+import type { QueryCombatTargets, CombatOperationContext } from '../skills/skillRuntime';
+interface EventContextDependencies {
+  readonly resolveCurrentSkillType?: (
+    target: string,
+    context?: CombatOperationContext,
+  ) => SkillType | undefined;
+  /** 按当前技能身份读取定义子类型；非原生战技返回 undefined，不增加事件载荷。 */
+  readonly resolveNormalSkillSubType?: (
+    target: string,
+    context?: CombatOperationContext,
+  ) => SkillDefinition['normalSkillSubType'];
+  readonly queryTargets?: QueryCombatTargets;
+  readonly entityTags?: ConditionHandler<'buffs'>;
+}
 
-const skillTagRegistry = new GameplayTagRegistry();
-
-export class EventContextConditionExecutor implements CombatOperationExecutor {
-  constructor(
-    readonly delegate: CombatOperationExecutor,
-    readonly matchBuffTags?: (
-      targetId: string,
-      ownedTags: readonly GameplayTag[],
-      requiredTags: readonly GameplayTag[],
-      match: GameplayTagQueryType,
-    ) => boolean,
-    readonly resolveCurrentSkillType?: (
-      target: string,
-      context?: CombatOperationContext,
-    ) => SkillType | undefined,
-    /** 按当前技能身份读取定义子类型；非原生战技返回 undefined，不增加事件载荷。 */
-    readonly resolveNormalSkillSubType?: (
-      target: string,
-      context?: CombatOperationContext,
-    ) => SkillDefinition['normalSkillSubType'],
-    readonly queryTargets?: NonNullable<CombatOperationExecutor['queryTargets']>,
-  ) {}
+/** 条件只读取当前事件或当前伤害、治疗、失衡修正上下文，不保留临时引用。 */
+export class EventContextConditionExecutor {
+  constructor(readonly dependencies: EventContextDependencies = {}) {}
 
   #matchesNormalSkillSubType(
     expected: SkillDefinition['normalSkillSubType'],
@@ -68,19 +56,18 @@ export class EventContextConditionExecutor implements CombatOperationExecutor {
     context?: CombatOperationContext,
   ): boolean {
     if (expected === undefined) return true;
-    if (this.resolveNormalSkillSubType === undefined)
+    if (this.dependencies.resolveNormalSkillSubType === undefined)
       throw new Error('normal skill subtype check requires an AbilitySystem resolver');
-    const actual = this.resolveNormalSkillSubType(target, context);
+    const actual = this.dependencies.resolveNormalSkillSubType(target, context);
     return actual === undefined || actual === expected;
   }
 
-  execute(step: ResolvedCombatOperationStep, context?: CombatOperationContext): boolean {
+  execute(step: OperationFor<'events'>, context?: CombatOperationContext): boolean {
     if (step.kind === 'storeCollectedBuffValue' || step.kind === 'modifyCollectedBuffValue') {
       const event = context?.event;
       if (
         context === undefined ||
         event === undefined ||
-        !('event' in event) ||
         (event.event !== 'collectAddedBuffBlackboard' &&
           event.event !== 'collectOutputBuffBlackboard')
       )
@@ -106,7 +93,7 @@ export class EventContextConditionExecutor implements CombatOperationExecutor {
       return true;
     }
     if (step.kind === 'changeOriginSkillToEventContextSkill') {
-      const event = context?.event && skillAbilityEvent(context.event);
+      const event = skillAbilityEvent(context?.event);
       const info = event?.payload.skillCastInfo;
       if (!info) return false;
       context?.overrideEnvironmentSkillCastInfo?.(info);
@@ -114,7 +101,7 @@ export class EventContextConditionExecutor implements CombatOperationExecutor {
     }
     if (step.kind === 'terminateAddingBuff') {
       if (!context) throw new Error('terminateAddingBuff requires an action context');
-      const event = context.event === undefined ? undefined : buffAbilityEvent(context.event);
+      const event = buffAbilityEvent(context?.event);
       if (
         event?.event === 'beforeAddedBuffBeforeImmune' ||
         event?.event === 'beforeOutputBuffBeforeImmune'
@@ -123,22 +110,13 @@ export class EventContextConditionExecutor implements CombatOperationExecutor {
       // 原生没有可取消上下文时仅记录日志，仍返回true。
       return true;
     }
-    if (step.kind === 'saveDamageSkillCastId') {
-      const id = currentDamageSkillCastId(context);
-      if (id === undefined || context?.saveCurrentBuffDamageSkillCastId === undefined) return false;
-      context.saveCurrentBuffDamageSkillCastId(id);
-      return true;
-    }
-    return context === undefined
-      ? this.delegate.execute(step)
-      : this.delegate.execute(step, context);
+    const id = currentDamageSkillCastId(context);
+    if (id === undefined || context?.saveCurrentBuffDamageSkillCastId === undefined) return false;
+    context.saveCurrentBuffDamageSkillCastId(id);
+    return true;
   }
 
-  end(step: ResolvedCombatOperationStep, context?: CombatOperationContext): void {
-    this.delegate.end?.(step, context);
-  }
-
-  evaluate(condition: CompiledCondition, context?: CombatOperationContext): boolean {
+  evaluate(condition: ConditionFor<'events'>, context?: CombatOperationContext): boolean {
     if (condition.kind === 'eventTransferredPartTagsMatch') {
       const payload = context?.event?.payload;
       const transfer =
@@ -147,7 +125,9 @@ export class EventContextConditionExecutor implements CombatOperationExecutor {
       const partId = transfer.mainBodyToPart.get(transfer.currentMainBodyId);
       if (partId === undefined) return false;
       const part = runtimeTargetFromEntityId(partId);
-      const matched = this.delegate.evaluate(
+      if (!this.dependencies.entityTags)
+        throw new Error('transferred part requires an entity tag query');
+      const matched = this.dependencies.entityTags.evaluate(
         {
           kind: 'entityTagMatch',
           target: { kind: 'inputTarget' },
@@ -164,23 +144,22 @@ export class EventContextConditionExecutor implements CombatOperationExecutor {
       return matched;
     }
     if (condition.kind === 'skillInterruptReasonIn') {
-      const event = context?.event === undefined ? undefined : skillAbilityEvent(context.event);
+      const event = skillAbilityEvent(context?.event);
       return (
         event?.event === 'skillInterrupted' && condition.reasons.includes(event.payload.reason)
       );
     }
     if (condition.kind === 'eventSkillTagsMatch') {
       const event = context?.event;
-      if (event === undefined || !('event' in event)) return false;
+      if (event === undefined) return false;
       const skill = skillAbilityEvent(event);
       const source = abilityEventSkillCastInfo(event);
       if (skill === undefined && source == null) return false;
       const tags = skill === undefined ? source?.originSkillTags : skill.payload.skillTags;
-      return skillTagRegistry.query(tags ?? [], condition.tags, condition.tagQueryType, true);
+      return queryGameplayTags(tags ?? [], condition.tags, condition.tagQueryType, true);
     }
     if (condition.kind === 'skillDamageTypeIn') {
-      const eventSkill =
-        context?.event === undefined ? undefined : skillAbilityEvent(context.event);
+      const eventSkill = skillAbilityEvent(context?.event);
       const element =
         eventSkill === undefined ? context?.executingSkillElement : eventSkill.payload.element;
       if (
@@ -223,11 +202,11 @@ export class EventContextConditionExecutor implements CombatOperationExecutor {
       }
     }
     if (modifierContext?.kind === 'heal' && condition.kind === 'eventHealTagsMatch') {
-      return matchValues(modifierContext.input.tags, condition.tags, condition.match);
+      return queryGameplayTags(modifierContext.input.tags, condition.tags, condition.match, true);
     }
     if (modifierContext?.kind === 'poise') {
       if (condition.kind === 'eventDamageTagsMatch')
-        return matchValues(modifierContext.input.tags, condition.tags, condition.match);
+        return queryGameplayTags(modifierContext.input.tags, condition.tags, condition.match, true);
     }
     // 原生检查遇到其他修正上下文时返回 false，不读取外层事件或中止模拟。
     if (
@@ -239,40 +218,11 @@ export class EventContextConditionExecutor implements CombatOperationExecutor {
         condition.kind === 'eventSkillCastMatchesBuffSource')
     )
       return false;
-    if (
-      condition.kind !== 'eventDamageTagsMatch' &&
-      condition.kind !== 'eventDamageGameplayTagsMatch' &&
-      condition.kind !== 'eventDamageTypeIn' &&
-      condition.kind !== 'eventInflictionElementIn' &&
-      condition.kind !== 'eventPhysicalInflictionTypeIn' &&
-      condition.kind !== 'eventCustomAbilityNameMatch' &&
-      condition.kind !== 'currentSkillTypeIn' &&
-      condition.kind !== 'eventSkillTypeIn' &&
-      condition.kind !== 'originSkillTypeIn' &&
-      condition.kind !== 'eventBuffFinishReasonIn' &&
-      condition.kind !== 'eventAbilityEntityFinishReasonIn' &&
-      condition.kind !== 'eventSkillIdIn' &&
-      condition.kind !== 'eventSkillCastMatchesBuffSource' &&
-      condition.kind !== 'eventBuffIdMatch' &&
-      condition.kind !== 'eventBuffEndedEarly' &&
-      condition.kind !== 'eventBuffTagsMatch' &&
-      condition.kind !== 'eventHealTagsMatch' &&
-      condition.kind !== 'eventSpGainMatch' &&
-      condition.kind !== 'eventConsumedBuffLayerCompare' &&
-      condition.kind !== 'eventBuffEnhanceLayerCompare' &&
-      condition.kind !== 'eventOverheal' &&
-      condition.kind !== 'eventProjectilePerfectDodgeCooldownEquals' &&
-      condition.kind !== 'eventProjectileIgnoreImmuneLevelCompare'
-    ) {
-      return context === undefined
-        ? this.delegate.evaluate(condition)
-        : this.delegate.evaluate(condition, context);
-    }
     if (condition.kind === 'eventBuffFinishReasonIn') {
       if (context?.buffFinishContext !== undefined)
         return condition.reasons.includes(context.buffFinishContext.reason);
       const event = context?.event;
-      if (!event || !('event' in event)) return false;
+      if (!event) return false;
       if (
         event.event !== 'finishedBuff' &&
         event.event !== 'buffEndsEarly' &&
@@ -285,21 +235,22 @@ export class EventContextConditionExecutor implements CombatOperationExecutor {
       const event = context?.event;
       return (
         event !== undefined &&
-        'event' in event &&
         (event.event === 'abilityEntityFinished' || event.event === 'abilityEntitySelfFinished') &&
         condition.reasons.includes(event.payload.finishReason)
       );
     }
     if (condition.kind === 'currentSkillTypeIn') {
-      if (this.resolveCurrentSkillType === undefined) {
+      if (this.dependencies.resolveCurrentSkillType === undefined) {
         throw new Error('currentSkillTypeIn requires an AbilitySystem resolver');
       }
-      if (!context || !this.queryTargets)
+      if (!context || !this.dependencies.queryTargets)
         throw new Error('current skill query requires action targets');
-      const target = firstRuntimeEntityTarget(this.queryTargets(condition.target, context));
+      const target = firstRuntimeEntityTarget(
+        this.dependencies.queryTargets(condition.target, context),
+      );
       const id = target === undefined ? undefined : runtimeTargetEntityId(target);
       if (id === undefined) return false;
-      const skillType = this.resolveCurrentSkillType(id, context);
+      const skillType = this.dependencies.resolveCurrentSkillType(id, context);
       return (
         skillType !== undefined &&
         condition.skillTypes.includes(skillType) &&
@@ -309,27 +260,21 @@ export class EventContextConditionExecutor implements CombatOperationExecutor {
     if (condition.kind === 'originSkillTypeIn') {
       const event = context?.event;
       // 按当前事件类型取来源；不回退到条件宿主。
+      if (!event) return false;
       const carriesOrigin =
-        event !== undefined &&
-        (('payload' in event &&
-          (event.event === 'abilityEntitySpawned' ||
-            event.event === 'abilityEntityFinished' ||
-            event.event === 'abilityEntitySelfFinished' ||
-            buffAbilityEvent(event) !== undefined)) ||
-          physicalAbilityEvent(event) !== undefined ||
-          inflictionAbilityEvent(event) !== undefined ||
-          spellBurstAbilityEvent(event) !== undefined ||
-          (damageAbilityEvent(event) !== undefined &&
-            'event' in event &&
-            (event.event === 'beforeDamageAction' ||
-              event.event === 'beforeOutputDamage' ||
-              event.event === 'outputDamage' ||
-              event.event === 'outputCriticalDamage')));
+        event.event === 'abilityEntitySpawned' ||
+        event.event === 'abilityEntityFinished' ||
+        event.event === 'abilityEntitySelfFinished' ||
+        event.event === 'beforeDamageAction' ||
+        event.event === 'beforeOutputDamage' ||
+        event.event === 'outputDamage' ||
+        event.event === 'outputCriticalDamage' ||
+        buffAbilityEvent(event) !== undefined ||
+        physicalAbilityEvent(event) !== undefined ||
+        inflictionAbilityEvent(event) !== undefined ||
+        spellBurstAbilityEvent(event) !== undefined;
       if (!carriesOrigin) return false;
-      const skillCastInfo =
-        context?.event !== undefined && 'payload' in context.event
-          ? abilityEventSkillCastInfo(context.event)
-          : context?.eventSkillCastInfo;
+      const skillCastInfo = abilityEventSkillCastInfo(event);
       if (skillCastInfo === undefined) {
         throw new Error('originSkillTypeIn requires an event source skill cast identity');
       }
@@ -348,7 +293,7 @@ export class EventContextConditionExecutor implements CombatOperationExecutor {
         condition.kind === 'eventBuffEnhanceLayerCompare' &&
         context?.buffFinishContext !== undefined
           ? context.buffFinishContext.layerCount
-          : event === undefined || !('payload' in event)
+          : event === undefined
             ? undefined
             : condition.kind === 'eventBuffEnhanceLayerCompare'
               ? event.event === 'buffEnhanceChanged' ||
@@ -380,14 +325,12 @@ export class EventContextConditionExecutor implements CombatOperationExecutor {
     }
     if (condition.kind === 'eventProjectilePerfectDodgeCooldownEquals') {
       return (
-        'event' in context.event &&
         context.event.event === 'beforeHitByProjectile' &&
         context.event.payload.isInPerfectDodgeCooldown === condition.value
       );
     }
     if (condition.kind === 'eventProjectileIgnoreImmuneLevelCompare') {
       return (
-        'event' in context.event &&
         context.event.event === 'beforeHitByProjectile' &&
         compareCombatNumbers(
           context.event.payload.ignoreImmuneLevel,
@@ -472,14 +415,11 @@ export class EventContextConditionExecutor implements CombatOperationExecutor {
       return (
         expected !== undefined &&
         (!isBuff || expected !== 0) &&
-        ('payload' in context.event
-          ? abilityEventSkillCastInfo(context.event)
-          : context.eventSkillCastInfo
-        )?.skillCastId === expected
+        abilityEventSkillCastInfo(context.event)?.skillCastId === expected
       );
     }
     if (condition.kind === 'eventBuffIdMatch') {
-      const event = eventBuffData(context.event);
+      const event = buffAbilityEvent(context.event)?.payload;
       const matched = event !== undefined && condition.buffIds.includes(event.buffId);
       if (matched && condition.buffIdOutputKey !== undefined) {
         context.blackboard.assign({ [condition.buffIdOutputKey]: event.buffId });
@@ -488,23 +428,14 @@ export class EventContextConditionExecutor implements CombatOperationExecutor {
     }
     if (condition.kind === 'eventBuffEndedEarly') {
       return (
-        'payload' in context.event &&
         (context.event.event === 'finishedBuff' || context.event.event === 'buffEndsEarly') &&
         (context.event.payload.reason === 'ignite' || context.event.payload.reason === 'early')
       );
     }
     if (condition.kind === 'eventBuffTagsMatch') {
-      const event = eventBuffData(context.event);
+      const event = buffAbilityEvent(context.event)?.payload;
       if (event === undefined) return false;
-      const matched =
-        this.matchBuffTags === undefined
-          ? matchValues(event.buffTags ?? [], condition.buffTags, condition.match)
-          : this.matchBuffTags(
-              'targetId' in event ? event.targetId : event.buff.owner.ownerId,
-              event.buffTags ?? [],
-              condition.buffTags,
-              condition.match,
-            );
+      const matched = queryGameplayTags(event.buffTags ?? [], condition.buffTags, condition.match);
       if (matched && condition.buffIdOutputKey !== undefined) {
         context.blackboard.assign({ [condition.buffIdOutputKey]: event.buffId });
       }
@@ -513,7 +444,7 @@ export class EventContextConditionExecutor implements CombatOperationExecutor {
     if (condition.kind === 'eventHealTagsMatch') {
       const event = context.event;
       const tags = healAbilityEvent(event)?.payload.tags ?? null;
-      return tags !== null && matchValues(tags, condition.tags, condition.match);
+      return tags !== null && queryGameplayTags(tags, condition.tags, condition.match, true);
     }
     if (condition.kind === 'eventSpGainMatch') {
       const event = spGainAbilityEvent(context.event)?.payload;
@@ -567,16 +498,12 @@ function matchDamageCondition(
   if (condition.kind === 'eventDamageGameplayTagsMatch') {
     const tags = damage.gameplayTags;
     return (
-      tags !== undefined && tags.length > 0 && matchValues(tags, condition.tags, condition.match)
+      tags !== undefined &&
+      tags.length > 0 &&
+      queryGameplayTags(tags, condition.tags, condition.match, true)
     );
   }
-  return matchValues(damage.tags, condition.tags, condition.match);
-}
-
-/** 只读取现有事件中的 Buff 数据，不重建或规范化通知对象。 */
-function eventBuffData(event: NonNullable<CombatOperationContext['event']>) {
-  if ('payload' in event) return buffAbilityEvent(event)?.payload;
-  return undefined;
+  return queryGameplayTags(damage.tags, condition.tags, condition.match, true);
 }
 
 function eventDamageProperties(event: NonNullable<CombatOperationContext['event']>): {
@@ -584,39 +511,13 @@ function eventDamageProperties(event: NonNullable<CombatOperationContext['event'
   readonly gameplayTags?: readonly GameplayTag[];
   readonly damageType?: DamageType;
 } | null {
-  if ('event' in event && event.event === 'afterKillEntity') return event.payload;
-  const damage = damageAbilityEvent(event);
-  if (damage !== undefined) return damage.payload;
-  return null;
-}
-
-function matchValues<T>(
-  actualValues: readonly T[],
-  expectedValues: readonly T[],
-  match: GameplayTagMatchType,
-): boolean {
-  const actual = new Set(actualValues);
-  const expected = new Set(expectedValues);
-  const hasAny = expectedValues.some(value => actual.has(value));
-  const hasAll = expectedValues.every(value => actual.has(value));
-  switch (match) {
-    case 'exact':
-      return actual.size === expected.size && hasAll;
-    case 'hasAny':
-      return hasAny;
-    case 'hasAll':
-      return hasAll;
-    case 'exceptAny':
-      return !hasAny;
-    case 'exceptAll':
-      return !hasAll;
-  }
+  return killAbilityEvent(event)?.payload ?? damageAbilityEvent(event)?.payload ?? null;
 }
 
 /** 原生只读取当前伤害包；不能退回 Buff 创建来源或正在响应的其他技能。 */
 function currentDamageSkillCastId(context?: CombatOperationContext): number | undefined {
   if (context?.modifierContext?.kind === 'damage')
     return context.modifierContext.input.skillCastId ?? 0;
-  const event = context?.event === undefined ? undefined : damageAbilityEvent(context.event);
+  const event = damageAbilityEvent(context?.event);
   return event === undefined ? undefined : (abilityEventSkillCastInfo(event)?.skillCastId ?? 0);
 }

@@ -1,30 +1,28 @@
+import type { OperationStepData } from '../state/actionState';
+import { requireOperationState } from '../actions/operationStepData';
+import type { ConditionFor, ConditionHandler } from '../actions/combatOperationDispatch';
+import type { OperationFor } from '../../compiler/combatProgram';
 import type { CompiledTargetQuery } from '../../compiler/compiledGraphData';
-import { singleTargetList, runtimeTargetEntityId } from '../../game-data/logicalAbilityEntity';
 import {
+  singleTargetList,
+  runtimeTargetEntityId,
   firstRuntimeEntityTarget,
   type RuntimeTargetRef,
 } from '../../game-data/logicalAbilityEntity';
 
 import { resolveDirectActionTargets } from '../abilities/targetContextOperationExecutor';
-import type { CompiledCondition } from '../../compiler/compiledGraphData.ts';
 import type { SpGainSource } from '../../game-data/operatorDefinition';
 /**
- * 技能操作执行链中的资源职责节点。
- * 只消费已闭环的资源步骤，其他步骤必须显式委托；未知步骤不能被吞掉或视作成功。
+ * 处理技能释放、处决和闪避产生的资源变化。
  */
-import type { CombatReceiptSink } from '../receipt/combatReceipt';
-import type { ResolvedCombatOperationStep } from '../../compiler/combatProgram';
+import type { CombatReceiptSink, CombatReceiptValue } from '../receipt/combatReceipt';
 import type { CombatClock } from '../time/combatClock';
 import type { CombatResources, SpChange, UltimateEnergyChange } from './combatResources';
-import type { CombatOperationContext, CombatOperationExecutor } from '../skills/skillRuntime';
+import type { QueryCombatTargets, CombatOperationContext } from '../skills/skillRuntime';
 import { resolveActionValueOperand } from '../actions/actionBlackboard';
 
 import type { AbilitySpGainPayload } from '../events/combatAbilityEvent';
-import { CombatOperationPrograms } from '../actions/combatOperationPrograms';
-import type { SkillResourceActionState } from '../state/actionState';
 import { operationProducer } from '../receipt/combatObjectIdentity';
-
-type RuntimeOperation = ResolvedCombatOperationStep;
 
 /** 资源执行节点所需的来源身份、账本、回执和后继执行器。 */
 export interface SkillResourceOperationDependencies {
@@ -39,32 +37,28 @@ export interface SkillResourceOperationDependencies {
   readonly readFinisherSpRecovery: (target: RuntimeTargetRef) => number | undefined;
   readonly onSpGained?: (event: AbilitySpGainPayload) => void;
   readonly onPerfectDodge?: (sourceOperatorId: string) => void;
-  readonly queryTargets?: NonNullable<CombatOperationExecutor['queryTargets']>;
-  readonly delegate: CombatOperationExecutor;
+  readonly queryTargets?: QueryCombatTargets;
+  readonly control?: ConditionHandler<'control'>;
 }
 
 /** 处理已还原的技能资源操作，并将其他操作继续委托。 */
-export class SkillResourceOperationExecutor implements CombatOperationExecutor {
-  readonly runtimeState: SkillResourceActionState;
-  readonly programs: CombatOperationPrograms;
+export class SkillResourceOperationExecutor {
+  constructor(readonly dependencies: SkillResourceOperationDependencies) {}
 
-  constructor(
-    readonly dependencies: SkillResourceOperationDependencies,
-    restored?: {
-      readonly state: SkillResourceActionState;
-      readonly programs: CombatOperationPrograms;
-    },
-  ) {
-    this.runtimeState = restored?.state ?? { ultimateRecoveryRestrictionHandles: new Map() };
-    this.programs = restored?.programs ?? new CombatOperationPrograms();
+  #checkControl(condition: ConditionFor<'control'>, context: CombatOperationContext): boolean {
+    if (!this.dependencies.control) throw new Error('SP gain requires operator control queries');
+    return this.dependencies.control.evaluate(condition, context);
   }
 
-  execute(step: RuntimeOperation, context?: CombatOperationContext): boolean {
+  execute(
+    step: OperationFor<'resources'>,
+    context?: CombatOperationContext,
+    data?: OperationStepData,
+  ): boolean {
     if (step.kind === 'restrictUltimateEnergyRecovery') {
       if (!context) throw new Error('ultimate-energy restriction requires an action context');
       const targets = this.#queryTargets(step.parameters.target, context);
-      const slot = this.programs.slot(step);
-      const handles = this.runtimeState.ultimateRecoveryRestrictionHandles.get(slot) ?? [];
+      const { handles } = requireOperationState(data, step.kind);
       for (const target of targets) {
         if (target.kind !== 'operator') continue;
         handles.push(
@@ -74,7 +68,6 @@ export class SkillResourceOperationExecutor implements CombatOperationExecutor {
           ),
         );
       }
-      this.runtimeState.ultimateRecoveryRestrictionHandles.set(slot, handles);
       return true;
     }
     if (step.kind === 'recoverDashEnergy') {
@@ -87,26 +80,12 @@ export class SkillResourceOperationExecutor implements CombatOperationExecutor {
         amount,
         step.parameters.canRecoverWhenOverdraft,
       );
-      this.dependencies.receipt.record({
-        frame: this.dependencies.clock.frame,
-        time: this.dependencies.clock.time,
-        event: 'DashEnergyChanged',
-        sourceId: this.dependencies.sourceOperatorId,
-        producedBy: operationProducer(context),
-        data: { skillId: this.dependencies.sourceActionId, ...change },
-      });
+      this.#record('DashEnergyChanged', context, { ...change });
       return true;
     }
     if (step.kind === 'recordPerfectDodge') {
       this.dependencies.onPerfectDodge?.(this.dependencies.sourceOperatorId);
-      this.dependencies.receipt.record({
-        frame: this.dependencies.clock.frame,
-        time: this.dependencies.clock.time,
-        event: 'PerfectDodgeSucceeded',
-        sourceId: this.dependencies.sourceOperatorId,
-        producedBy: operationProducer(context),
-        data: { skillId: this.dependencies.sourceActionId },
-      });
+      this.#record('PerfectDodgeSucceeded', context);
       return true;
     }
     if (step.kind === 'changeResource') {
@@ -121,7 +100,7 @@ export class SkillResourceOperationExecutor implements CombatOperationExecutor {
         p.resource === 'sp' &&
         p.onlyMainOperator &&
         (source.kind !== 'operator' ||
-          !this.dependencies.delegate.evaluate(
+          !this.#checkControl(
             {
               kind: 'checkMainCharacter',
               target: { kind: 'inputTarget' },
@@ -132,8 +111,6 @@ export class SkillResourceOperationExecutor implements CombatOperationExecutor {
         return true;
       const read = (value: typeof p.amount): number => {
         if (typeof value === 'number') return value;
-        if (context === undefined)
-          throw new Error('dynamic resource amount requires an action context');
         return Math.fround(resolveActionValueOperand(value, context.blackboard));
       };
       const amount = read(p.amount);
@@ -184,12 +161,6 @@ export class SkillResourceOperationExecutor implements CombatOperationExecutor {
       return true;
     }
 
-    if (step.kind !== 'gainSquadUltimateEnergyFromSkillCost') {
-      return context === undefined
-        ? this.dependencies.delegate.execute(step)
-        : this.dependencies.delegate.execute(step, context);
-    }
-
     const changes = this.dependencies.resources.gainSquadUltimateEnergyFromSkillCost(
       this.dependencies.sourceOperatorId,
       context?.skillCastInfo?.nonReturnedSpCost ?? this.dependencies.getNonReturnedSpCost(),
@@ -199,10 +170,13 @@ export class SkillResourceOperationExecutor implements CombatOperationExecutor {
     return true;
   }
 
-  end(step: ResolvedCombatOperationStep, context?: CombatOperationContext): void {
+  end(
+    step: OperationFor<'resources'>,
+    context?: CombatOperationContext,
+    data?: OperationStepData,
+  ): void {
     if (step.kind === 'restrictUltimateEnergyRecovery') {
-      const slot = this.programs.slot(step);
-      const handles = this.runtimeState.ultimateRecoveryRestrictionHandles.get(slot) ?? [];
+      const { handles } = requireOperationState(data, step.kind);
       for (const handle of handles) {
         const clearChange = this.dependencies.resources.revertUltimateEnergyRecoveryRestriction(
           handle,
@@ -210,16 +184,9 @@ export class SkillResourceOperationExecutor implements CombatOperationExecutor {
         );
         if (clearChange !== null) this.#recordUltimateEnergyChange(clearChange, context);
       }
-      this.runtimeState.ultimateRecoveryRestrictionHandles.delete(slot);
+      handles.length = 0;
       return;
     }
-    this.dependencies.delegate.end?.(step, context);
-  }
-
-  evaluate(condition: CompiledCondition, context?: CombatOperationContext): boolean {
-    return context === undefined
-      ? this.dependencies.delegate.evaluate(condition)
-      : this.dependencies.delegate.evaluate(condition, context);
   }
 
   #queryTargets(
@@ -238,24 +205,12 @@ export class SkillResourceOperationExecutor implements CombatOperationExecutor {
     context?: CombatOperationContext,
     sourceId = this.dependencies.sourceOperatorId,
   ): void {
-    this.dependencies.receipt.record({
-      frame: this.dependencies.clock.frame,
-      time: this.dependencies.clock.time,
-      event: 'SpChanged',
+    this.#record(
+      'SpChanged',
+      context,
+      { recipient: 'team', ...change, spGainSource: source },
       sourceId,
-      producedBy: operationProducer(context),
-      data: {
-        skillId: this.dependencies.sourceActionId,
-        recipient: 'team',
-        baseValue: change.baseValue,
-        requestedValue: change.requestedValue,
-        actualValue: change.actualValue,
-        previousValue: change.previousValue,
-        currentValue: change.currentValue,
-        gainKind: change.gainKind,
-        spGainSource: source,
-      },
-    });
+    );
     // 原生 OnObtainAtb 以 Value（效率结算后的请求量）决定是否发布；即使技力已满、
     // RealDelta 为 0，Pogranichnik 等监听器仍需观察这次技能产出。
     if (change.requestedValue > 0) {
@@ -274,23 +229,32 @@ export class SkillResourceOperationExecutor implements CombatOperationExecutor {
     context?: CombatOperationContext,
     sourceId = this.dependencies.sourceOperatorId,
   ): void {
-    this.dependencies.receipt.record({
-      frame: this.dependencies.clock.frame,
-      time: this.dependencies.clock.time,
-      event: 'UltimateEnergyChanged',
+    const { operatorId, ...values } = change;
+    this.#record(
+      'UltimateEnergyChanged',
+      context,
+      { recipient: 'operator', ...values },
+      sourceId,
+      operatorId,
+    );
+  }
+
+  #record(
+    event: string,
+    context: CombatOperationContext | undefined,
+    data?: Readonly<Record<string, CombatReceiptValue>>,
+    sourceId = this.dependencies.sourceOperatorId,
+    targetId?: string,
+  ): void {
+    const { clock, receipt, sourceActionId } = this.dependencies;
+    receipt.record({
+      frame: clock.frame,
+      time: clock.time,
+      event,
       sourceId,
       producedBy: operationProducer(context),
-      targetId: change.operatorId,
-      data: {
-        skillId: this.dependencies.sourceActionId,
-        recipient: 'operator',
-        baseValue: change.baseValue,
-        requestedValue: change.requestedValue,
-        applied: change.applied,
-        actualValue: change.actualValue,
-        previousValue: change.previousValue,
-        currentValue: change.currentValue,
-      },
+      ...(targetId === undefined ? {} : { targetId }),
+      data: { skillId: sourceActionId, ...data },
     });
   }
 }

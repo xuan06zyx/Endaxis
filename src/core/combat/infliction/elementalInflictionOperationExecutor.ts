@@ -1,22 +1,14 @@
-import type { CompiledTargetQuery } from '../../compiler/compiledGraphData';
-import type { ResolvedCombatStepForKind } from '../../compiler/combatProgram';
+import type { OperationFor, ResolvedCombatStepForKind } from '../../compiler/combatProgram';
 
 import {
   firstRuntimeEntityTarget,
   runtimeTargetEntityId,
   type RuntimeTargetRef,
 } from '../../game-data/logicalAbilityEntity';
-import type { CompiledCondition } from '../../compiler/compiledGraphData.ts';
-import type { CombatObjectRef } from '../receipt/combatReceipt';
 
-/**
- * 元素附着步骤与目标 Buff 容器、关卡事件之间的装配点。
- * 必须在操作序列给定的位置同步执行，不能由投影层根据伤害结果事后补算。
- */
-import type { ResolvedCombatOperationStep } from '../../compiler/combatProgram';
 import { operationProducer } from '../receipt/combatObjectIdentity';
-import type { CombatReceiptSink } from '../receipt/combatReceipt';
-import type { CombatOperationContext, CombatOperationExecutor } from '../skills/skillRuntime';
+import type { CombatObjectRef, CombatReceiptSink } from '../receipt/combatReceipt';
+import type { QueryCombatTargets, CombatOperationContext } from '../skills/skillRuntime';
 import type { CombatSkillCastInfo } from '../state/foundationState';
 import type { CombatClock } from '../time/combatClock';
 import {
@@ -27,7 +19,6 @@ import {
 } from './elementalInfliction';
 import type { ElementalInflictionBuffIdentity } from './elementalInflictionBuffAdapter';
 
-type RuntimeOperation = ResolvedCombatOperationStep;
 type InflictionStep = ResolvedCombatStepForKind<'applyElementalInfliction'>;
 
 export const ELEMENTAL_INFLICTION_EVENTS = [
@@ -52,29 +43,27 @@ export interface ElementalInflictionEventPayload {
 
 /** 元素附着执行节点所需的状态读写、事件、回执和后继执行端口。 */
 export interface ElementalInflictionOperationDependencies {
-  readonly queryTargets?: (
-    query: CompiledTargetQuery,
-    context: CombatOperationContext,
-  ) => readonly RuntimeTargetRef[];
+  readonly queryTargets?: QueryCombatTargets;
   readonly resolveDefaultTarget?: () => RuntimeTargetRef | undefined;
   readonly resolveInflictionTarget?: (target: RuntimeTargetRef) => RuntimeTargetRef;
   readonly sourceOperatorId: string;
   /** 存档中的技能释放身份；附着回执凭它与具体施放对应。单元测试程序可能缺失。 */
   readonly castId?: string;
   readonly targetId: string;
+  readonly hasEnemy: (id: string) => boolean;
   readonly skillId: string;
   readonly clock: CombatClock;
   readonly receipt: CombatReceiptSink;
   readonly getExistingAttachment: (
-    sourceId?: string,
-    targetId?: string,
+    sourceId: string,
+    targetId: string,
   ) => ExistingElementalAttachment | null;
   readonly applyOperation: (
     operation: ElementalInflictionOperation,
     skillCastInfo: CombatSkillCastInfo | undefined,
-    producedBy?: CombatObjectRef,
-    sourceId?: string,
-    targetId?: string,
+    producedBy: CombatObjectRef | undefined,
+    sourceId: string,
+    targetId: string,
   ) => ElementalInflictionBuffIdentity | void;
   readonly triggerSpellBurst?: (payload: {
     readonly targetId: string;
@@ -90,18 +79,17 @@ export interface ElementalInflictionOperationDependencies {
     event: ElementalInflictionEvent,
     payload: ElementalInflictionEventPayload,
   ) => void;
-  readonly delegate: CombatOperationExecutor;
 }
 
 /** 在目标解析后、后续命中步骤前执行一次附着。 */
-export class ElementalInflictionOperationExecutor implements CombatOperationExecutor {
+/**
+ * 元素附着步骤与目标 Buff 容器、关卡事件之间的装配点。
+ * 必须在操作序列给定的位置同步执行，不能由投影层根据伤害结果事后补算。
+ */
+export class ElementalInflictionOperationExecutor {
   constructor(readonly dependencies: ElementalInflictionOperationDependencies) {}
 
-  prepare(step: ResolvedCombatOperationStep, context: CombatOperationContext): void {
-    this.dependencies.delegate.prepare?.(step, context);
-  }
-
-  execute(step: RuntimeOperation, context?: CombatOperationContext): boolean {
+  execute(step: OperationFor<'infliction'>, context?: CombatOperationContext): boolean {
     if (step.kind === 'triggerSpellBurst') {
       if (this.dependencies.triggerSpellBurst === undefined)
         throw new Error(`spell burst '${step.parameters.burstType}' has no runtime port`);
@@ -113,11 +101,6 @@ export class ElementalInflictionOperationExecutor implements CombatOperationExec
       });
       return true;
     }
-    if (step.kind !== 'applyElementalInfliction') {
-      return context === undefined
-        ? this.dependencies.delegate.execute(step)
-        : this.dependencies.delegate.execute(step, context);
-    }
     let sourceId = this.dependencies.sourceOperatorId;
     if (step.parameters.source !== undefined) {
       if (!context || !this.dependencies.queryTargets)
@@ -127,60 +110,45 @@ export class ElementalInflictionOperationExecutor implements CombatOperationExec
       );
       // 原生来源为空返回成功，并且不继续读取目标。
       if (source === undefined) return true;
-      const id = runtimeTargetEntityId(source);
-      if (id === undefined) throw new Error('elemental infliction source must be an entity');
-      sourceId = id;
+      sourceId = runtimeTargetEntityId(source);
     }
-    if (typeof step.parameters.target === 'object') {
-      if (!context || !this.dependencies.queryTargets)
-        throw new Error('elemental infliction target requires target bindings');
-      const targets = this.dependencies.queryTargets(step.parameters.target, context);
-      for (const target of targets) {
-        // 位置点可出现在命中目标组中，但没有可承载元素附着的实体。
-        if (target.kind === 'spatialPoint') continue;
-        const routed = this.dependencies.resolveInflictionTarget?.(target) ?? target;
-        if (routed.kind !== 'enemy')
-          throw new Error('elemental infliction target is not the bound enemy');
-        // 不去重：原生逐项处理目标；两个部位转到同一主体仍是两次附着。
-        this.#apply(step, context, sourceId, runtimeTargetEntityId(routed)!);
-      }
-      return true;
-    }
-    if (step.parameters.target !== 'buffOwner' && this.dependencies.resolveDefaultTarget) {
-      const target = this.dependencies.resolveDefaultTarget();
-      if (target === undefined) return true;
-      const routed = this.dependencies.resolveInflictionTarget?.(target) ?? target;
-      if (routed.kind !== 'enemy')
-        throw new Error('elemental infliction default target is not an enemy');
-      return this.#apply(step, context, sourceId, runtimeTargetEntityId(routed)!);
-    }
-    // 保留 Owner 身份并在产生任何事件前校验当前支持的敌人宿主，
-    // 避免把挂在干员或能力实体上的动作悄悄转成对木桩施加附着。
-    if (step.parameters.target === 'buffOwner') {
-      if (context?.buffOwnerId === undefined)
+    const { target } = step.parameters;
+    if (target === 'buffOwner') {
+      const ownerId = context?.buffOwnerId;
+      if (ownerId === undefined)
         throw new Error("elemental infliction target 'buffOwner' requires a Buff lifecycle owner");
-      if (
-        context.buffOwnerId !== this.dependencies.targetId &&
-        !context.buffOwnerId.startsWith('enemy:')
-      )
-        throw new Error(
-          `elemental infliction target '${context.buffOwnerId}' is not the bound enemy`,
-        );
+      return this.#apply(step, context, sourceId, ownerId);
     }
-    return this.#apply(
-      step,
-      context,
-      sourceId,
-      step.parameters.target === 'buffOwner' ? context!.buffOwnerId! : this.dependencies.targetId,
-    );
+    const { queryTargets, resolveDefaultTarget, resolveInflictionTarget, targetId } =
+      this.dependencies;
+    let targets: readonly RuntimeTargetRef[];
+    if (typeof target === 'object') {
+      if (!context || !queryTargets)
+        throw new Error('elemental infliction target requires target bindings');
+      targets = queryTargets(target, context);
+    } else if (resolveDefaultTarget) {
+      const selected = resolveDefaultTarget();
+      if (!selected) return true;
+      targets = [selected];
+    } else return this.#apply(step, context, sourceId, targetId);
+    // 两个部位可以指向同一主体，原生仍按查询顺序施加两次附着。
+    for (const candidate of targets) {
+      if (candidate.kind === 'spatialPoint') continue;
+      const routed = resolveInflictionTarget?.(candidate) ?? candidate;
+      if (routed.kind !== 'enemy')
+        throw new Error('elemental infliction target is not the bound enemy');
+      this.#apply(step, context, sourceId, routed.enemyId);
+    }
+    return true;
   }
-
   #apply(
     step: InflictionStep,
     context: CombatOperationContext | undefined,
     sourceId: string,
     targetId: string,
   ): boolean {
+    if (!this.dependencies.hasEnemy(targetId))
+      throw new Error(`elemental infliction target '${targetId}' is not the bound enemy`);
     const payload: ElementalInflictionEventPayload = {
       sourceId,
       targetId,
@@ -270,15 +238,5 @@ export class ElementalInflictionOperationExecutor implements CombatOperationExec
       },
     });
     return true;
-  }
-
-  end(step: ResolvedCombatOperationStep, context?: CombatOperationContext): void {
-    this.dependencies.delegate.end?.(step, context);
-  }
-
-  evaluate(condition: CompiledCondition, context?: CombatOperationContext): boolean {
-    return context === undefined
-      ? this.dependencies.delegate.evaluate(condition)
-      : this.dependencies.delegate.evaluate(condition, context);
   }
 }

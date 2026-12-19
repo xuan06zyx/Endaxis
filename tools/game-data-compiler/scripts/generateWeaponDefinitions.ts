@@ -1,10 +1,10 @@
+import { isMain } from './cli.ts';
 import type { GraphSharedEntityValueUsage } from '../src/compiler/optimization/graphValueOptimization.ts';
 import { GameplayTagRegistry } from '../src/source/nativeGameplayTags.ts';
 import { readGameplayTagPaths } from './readGameplayTagPaths.ts';
 import { formatGeneratedSource } from '../src/compiler/publication/formatGeneratedSource.ts';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 
 import { attachWeaponProductIdentities } from '../src/domains/weapon/productIdentity.ts';
 import {
@@ -24,10 +24,9 @@ import type { BuildDefinitionDiagnosticSource } from '../src/compiler/build/form
 import type { DefinitionOptimizationMode } from '../src/compiler/optimization/definitionOptimization.ts';
 import type { DefinitionProgramOptimizationReport } from '../src/compiler/finalizeDefinitions.ts';
 import { finalizeWeaponDefinition } from '../src/compiler/finalizeDefinitions.ts';
-import {
-  createNativeJsonEncodingReader,
-  type NativeJsonEncodingSchema,
-} from '../src/source/nativeJsonEncoding.ts';
+import type { NativeJsonEncodingSchema } from '../src/source/nativeJsonEncoding.ts';
+import { requireRecord } from '../src/source/primitives.ts';
+import { readEquipmentEffects } from './readEquipmentEffects.ts';
 
 export interface WeaponDefinitionSourceArguments {
   readonly tables: string;
@@ -47,16 +46,14 @@ interface Arguments extends WeaponDefinitionSourceArguments {
 }
 
 /** 从同批原始文件编译完整武器行为；不优化、渲染或写盘，来源阻断仍按生成入口报错。 */
-export function compileWeaponDefinitionsFromFiles(args: WeaponDefinitionSourceArguments) {
+export function compileWeaponDefinitionsFromFiles(
+  args: WeaponDefinitionSourceArguments,
+  { skillData, buffData } = readEquipmentEffects(args).weapons,
+) {
   const weaponTable = readJson(path.join(args.tables, 'WeaponBasicTable.json'));
   const upgradeTable = readJson(path.join(args.tables, 'WeaponUpgradeTemplateTable.json'));
   const patchTable = readJson(path.join(args.tables, 'SkillPatchTable.json'));
   const itemTable = readJson(path.join(args.tables, 'ItemTable.json'));
-  const readNative = args.nativeJsonEncoding
-    ? createNativeJsonEncodingReader(args.nativeJsonEncoding)
-    : undefined;
-  const skillData = readDefinitionDirectory(args.skillData, 'skillId', readNative);
-  const buffData = readDefinitionDirectory(args.buffData, 'id', readNative);
   const staticBatch = compileWeaponStaticDefinitionsIndependently(
     weaponTable,
     upgradeTable,
@@ -261,41 +258,6 @@ export function parseArguments(values: readonly string[]): Arguments {
   };
 }
 
-function readDefinitionDirectory(
-  directory: string,
-  identityField: 'skillId' | 'id',
-  readNative?: ReturnType<typeof createNativeJsonEncodingReader>,
-): Record<string, unknown> {
-  const result: Record<string, unknown> = {};
-  for (const name of fs
-    .readdirSync(directory)
-    .filter(name => name.endsWith('.json'))
-    .sort()) {
-    if (!/^[A-Za-z0-9._-]+\.json$/.test(name)) {
-      throw new Error(`${directory}: unsafe definition filename ${JSON.stringify(name)}`);
-    }
-    const file = path.join(directory, name);
-    const raw = readJson(file);
-    const value = readNative
-      ? readNative(
-          raw,
-          `Beyond.Gameplay.Core.${identityField === 'skillId' ? 'SkillData' : 'BuffData'}`,
-          file,
-        )
-      : raw;
-    const row = requireRecord(value, name);
-    const identity = row[identityField];
-    if (typeof identity !== 'string' || identity.length === 0) {
-      throw new Error(`${name}.${identityField}: expected non-empty string`);
-    }
-    if (identity in result) {
-      throw new Error(`${name}.${identityField}: duplicate identity ${JSON.stringify(identity)}`);
-    }
-    result[identity] = value;
-  }
-  return result;
-}
-
 export function checkGeneratedFiles(
   outputDirectory: string,
   files: readonly RenderedWeaponDefinitionFileSource[],
@@ -343,13 +305,6 @@ function readJson(filePath: string): unknown {
   return JSON.parse(fs.readFileSync(filePath, 'utf8'));
 }
 
-function requireRecord(value: unknown, sourcePath: string): Record<string, unknown> {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-    throw new Error(`${sourcePath}: expected object`);
-  }
-  return value as Record<string, unknown>;
-}
-
 async function run(): Promise<void> {
   const result = await generateWeaponDefinitions(parseArguments(process.argv.slice(2)));
   process.stdout.write(
@@ -357,6 +312,6 @@ async function run(): Promise<void> {
   );
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta.url)) {
   await run();
 }

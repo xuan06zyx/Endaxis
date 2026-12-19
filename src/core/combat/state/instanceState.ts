@@ -1,3 +1,5 @@
+import type { AbilityEvent } from '../../../../packages/game-data-contract/src/abilityEvents';
+import type { ProjectileCallbackEvent } from '../../../../packages/game-data-contract/src/projectileSchedule';
 import type { ProjectileHitParameters } from '../../../../packages/game-data-contract/src/actions';
 import type { CombatFaction } from '../../../../packages/game-data-contract/src/primitives';
 /**
@@ -16,20 +18,19 @@ import type { ProjectileScheduleState } from './projectileScheduleState';
 import type {
   AbilityEntityTargetRef,
   LogicalAbilityEntityDefinition,
+  EnemyTargetRef,
   RuntimeTargetRef,
 } from '../../game-data/logicalAbilityEntity';
 import type { DamageType } from '../../game-data/operatorDefinition';
 import type {
   AbilityEntityChildSkillState,
   CallbackSkillHostState,
-  DamageCalculationSnapshotState,
   PassiveAbilityEventState,
   RuntimeTargetContextState,
 } from './abilityState';
 import type {
   ActionSequenceHostState,
   ActionSequenceState,
-  CombatOperationHostState,
   TimelineRuntimeState,
 } from './actionState';
 import type { CombatVitalsState, TimedMarkerState } from './environmentState';
@@ -38,7 +39,6 @@ import {
   createActionBlackboardState,
   createCombatAttributeState,
   type AbilityEventSubscriptionReference,
-  type AbilityResponseEventName,
   type ActionBlackboardState,
   type BuffFinishReason,
   type BuffReference,
@@ -47,9 +47,9 @@ import {
   type CombatSkillCastInfo,
   type DamageModifierState,
   type GlobalBuffInstanceState,
-  type HealModifier,
+  type HealModifierState,
   type LogicalAbilityEntityFinishReason,
-  type PoiseModifier,
+  type PoiseModifierState,
   type SharedSpGainModifier,
   type SharedSpGainModifierState,
 } from './foundationState';
@@ -70,7 +70,7 @@ export type SkillAffixObjectReference =
 export interface SkillAffixState {
   readonly instanceId: number;
   readonly objectReferences: Map<number, SkillAffixObjectReference>;
-  readonly eventSubscriptions: Map<AbilityResponseEventName, AbilityEventSubscriptionReference[]>;
+  readonly eventSubscriptions: Map<AbilityEvent, AbilityEventSubscriptionReference[]>;
   postSkillRequestRegistrationId: number | null;
   nextObjectReferenceId: number;
   readonly skillCastId: number;
@@ -105,14 +105,12 @@ export interface BuffEventResponseState {
 
 /** 一个 Buff 生命周期的动作进度和共享执行数据。 */
 export interface BuffActionHostState {
-  readonly operations: CombatOperationHostState;
   readonly affixes: SkillAffixState[];
   nextAffixId: number;
   readonly eventResponses: BuffEventResponseState[];
   readonly sequenceHost: ActionSequenceHostState;
   readonly targets: RuntimeTargetContextState;
-  readonly damageSnapshots: DamageCalculationSnapshotState;
-  enable: ActionSequenceState[] | null;
+  duringEnable: ActionSequenceState[] | null;
   trigger: ActionSequenceState[] | null;
   readonly instantSequences: Map<string, ActionSequenceState[]>;
   scheduled: BuffScheduledActionState | null;
@@ -121,11 +119,11 @@ export interface BuffActionHostState {
 
 export interface GlobalBuffState {
   nextInstanceId: number;
-  readonly groups: Map<string, GlobalBuffInstanceState[]>;
+  readonly instances: Map<number, GlobalBuffInstanceState>;
 }
 
 export function createGlobalBuffState(): GlobalBuffState {
-  return { nextInstanceId: 1, groups: new Map() };
+  return { nextInstanceId: 1, instances: new Map() };
 }
 
 /** Soul 的主体绑定与独立生命账本；主体不是施法来源，也不随控制器重设目标改变。 */
@@ -134,9 +132,10 @@ export interface AbilityEntitySoulState {
   readonly onlyHitByNormalAttack: boolean;
   readonly halfBlockAngle: number;
   readonly canBeDirectlyBuffed: boolean;
+  readonly asIndividualInExcludeTargetProcessor: boolean;
   readonly damageTransferType: 'sharedDamage';
   readonly useMainBodyPoise: boolean;
-  readonly mainBody: RuntimeTargetRef;
+  readonly mainBody: EnemyTargetRef;
   readonly vitals: CombatVitalsState;
   damageRatio: number;
   poiseRatio: number;
@@ -144,8 +143,6 @@ export interface AbilityEntitySoulState {
 
 /** 能力实体的身份、寿命、标记、子技能与黑板数据。 */
 export interface LogicalAbilityEntityState {
-  /** 出生时的位置快照，不随来源移动或回收而改变。 */
-
   /** 创建时实际使用的固定定义槽位；与是否继承伤害施法来源无关。 */
   readonly definitionProgramId?: number;
   buffContainerCreated: boolean;
@@ -189,11 +186,24 @@ export interface LogicalAbilityEntityDirectoryState {
 }
 
 /** 发射时确定的投射物回调输入，以及命中后创建的技能宿主数据。 */
+/** 发射动作的绑定。回调技能自己的程序和继承的施法身份都不能替代发射来源。 */
+export interface ProjectileActionSource {
+  readonly ownerId: string;
+  readonly sourceActionId: string;
+  /** 非施法来源按宿主和动作 ID 重新绑定。独立实体技能没有干员的技能程序。 */
+  readonly skill?: {
+    readonly definitionOwnerId: string;
+    readonly castId?: string;
+    readonly program: { readonly key: string } | { readonly childSkillId: string };
+  };
+}
+
 export interface ProjectileCallbackState {
+  readonly launchSource?: ProjectileActionSource;
   /** 回调输入目标；launch 为投射物自身，hit 不得在执行时重新选择主控。 */
   inputTarget?: RuntimeTargetRef;
   /** 启动本程序的原生事件；恢复沿用该字段，不根据是否已有宿主猜测。 */
-  readonly event: 'launch' | 'hit' | 'block' | 'reach' | 'finish';
+  readonly event: ProjectileCallbackEvent;
   programId: number | null;
   readonly definitionOperatorId: string;
   readonly skillId: string;
@@ -203,11 +213,11 @@ export interface ProjectileCallbackState {
 }
 
 export interface ProjectileHitTargets {
-  /** 碰撞近似在命中时选择目标；显式到达目标保留发射身份。 */
-  readonly resolveOnHit?: boolean;
+  /** 省略时在碰撞帧选目标。显式列表固定发射时的身份，空列表也不得重新选取。 */
+  readonly targets?: readonly RuntimeTargetRef[];
   readonly onlyHitTargets?: readonly RuntimeTargetRef[];
-  readonly targets: readonly RuntimeTargetRef[];
   readonly hitTagFilter?: ProjectileHitParameters['hitTagFilter'];
+  readonly blockOnMiss?: boolean;
 }
 
 export interface ProjectileLifetimeState {
@@ -344,15 +354,17 @@ export interface BuffInstanceState<Key extends string> {
   sourceAttributeOwnerId: string | null;
   skillCastInfo: CombatSkillCastInfo | null;
   priority: number;
+  /** 上次已发布的伤害修正。恢复后首次刷新也只记录真实变化。 */
+  lastDamageEffectSignature?: string;
   damageModifiers: readonly DamageModifierState[];
-  healModifiers: readonly HealModifier[];
-  poiseModifiers: readonly PoiseModifier[];
+  healModifiers: readonly HealModifierState[];
+  poiseModifiers: readonly PoiseModifierState[];
   readonly shields: BuffShieldState[];
   readonly blackboard: ActionBlackboardState;
   readonly lifecycle: BuffLifecycleState;
   readonly trigger: BuffTriggerState;
   readonly attributes: BuffAttributeState<Key>;
-  readonly children: BuffChildrenState;
+  readonly children: BuffReference[];
 }
 
 export function createBuffInstanceState<Key extends string>(
@@ -383,15 +395,15 @@ export function createBuffInstanceState<Key extends string>(
     lifecycle: createBuffLifecycleState(),
     trigger: createBuffTriggerState(),
     attributes: createBuffAttributeState<Key>(),
-    children: createBuffChildrenState(),
+    children: [],
   };
 }
 
 export interface BuffContainerState<Key extends string = string> {
   readonly sharedSpGainModifiers: SharedSpGainModifierState | null;
   readonly damageModifiers: DamageModifierState[];
-  readonly healModifiers: HealModifier[];
-  readonly poiseModifiers: PoiseModifier[];
+  readonly healModifiers: HealModifierState[];
+  readonly poiseModifiers: PoiseModifierState[];
   readonly activeShields: BuffShieldState[];
   readonly sustainedProtections: Map<BuffInstanceState<Key>, readonly [number, number]>;
   readonly attributes: CombatAttributeState<Key>;
@@ -429,14 +441,6 @@ export function createBuffContainerState<Key extends string = string>(
     entityTagCounts: new Map(),
     addingCooldowns: new Map(),
   };
-}
-
-export interface BuffChildrenState {
-  readonly members: Map<string, BuffReference>;
-}
-
-export function createBuffChildrenState(): BuffChildrenState {
-  return { members: new Map() };
 }
 
 export interface BuffAttributeState<Key extends string> {

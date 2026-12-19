@@ -1,6 +1,7 @@
+import { isMain } from './cli.ts';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { format, resolveConfig } from 'prettier';
 import type * as Contract from '../../../packages/game-data-contract/src/index.ts';
@@ -11,7 +12,7 @@ import { compileGlobalBuffTemplate } from '../src/compiler/buffs/globalBuffProje
 import { compileStandardStumpBuffClosure } from '../src/compiler/buffs/standardStumpBuffClosure.ts';
 import { readGeneratedTimeDilationPriorities } from '../src/compiler/catalogs/generatedTimeDilationCatalog.ts';
 import { resolveContractBuffBindings } from '../src/domains/contingencyContract/contractBuffBindings.ts';
-import { imageRefFromPath } from '../src/compiler/publication/imageResources.ts';
+import { imageRefFromPath } from '../../../src/core/game-data/imageCatalog.ts';
 import { finalizeDefinitionResources } from '../src/compiler/finalizeDefinitions.ts';
 import type {
   ActionGraphReference,
@@ -701,6 +702,6 @@ async function main(values: readonly string[]): Promise<void> {
   process.stdout.write(`${JSON.stringify(result)}\n`);
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta.url)) {
   await main(process.argv.slice(2));
 }

@@ -1,3 +1,5 @@
+import { trackSkillCastChains } from '../../core/project/skillCastPlacement';
+import { createTestTrack } from '../../core/project/fixtures/track';
 import { effectScope, nextTick, shallowRef } from 'vue';
 import { describe, expect, it, vi } from 'vitest';
 import type { ScenarioDocument } from '../../core/project/schema';
@@ -6,19 +8,27 @@ import { createEmptyScenario } from '../../core/project/createProject';
 import { arclight, perlica, zhuangFangyi } from '../../data/operators';
 import { gameDataRepository } from '../../data/gameDataRepository';
 import { skillSettings } from '../../data/combat/skillSettings';
-import { placeSkillGroup } from './interaction/placeSkillGroup';
+import { placeSkillGroup } from '../../application/editor/skillGroupPlacement';
 import {
   filterHideUiPlacementReceipts,
   projectHideUiPlacementIntervals,
   snapSkillPlacementDelta,
 } from './interaction/hideUiPlacement';
-import { matchingPublishedSkillCastIds } from './interaction/skillCastGroupInteraction';
-import { projectSkillCastActualDurationFrames } from '../../core/projection/timelineDisplayTime';
+import { matchPublishedSkillCasts } from './interaction/skillCastGroupInteraction';
+import { projectSkillCastTiming } from '../../core/projection/timelineDisplayTime';
 import {
   ScenarioSimulationService,
   type ScenarioSimulationRun,
 } from '../../application/simulation/scenarioSimulationService';
-import { useScenarioSimulation, type UseScenarioSimulationResult } from './useScenarioSimulation';
+import {
+  PREVIEW_HISTORY_LIMIT,
+  PREVIEW_IDLE_MS,
+} from '../../application/simulation/scenarioSimulationInputs';
+import {
+  useScenarioSimulation,
+  type UseScenarioSimulationResult,
+  type UseScenarioSimulationOptions,
+} from './useScenarioSimulation';
 import {
   CombatReceiptCollector,
   type CombatReceiptEntry,
@@ -58,7 +68,10 @@ async function waitFor(predicate: () => boolean, timeoutMs = 1000): Promise<void
   }
 }
 
-function createHarness(initial: ScenarioDocument, simulationService = service) {
+function createHarness(
+  initial: ScenarioDocument,
+  simulationService: UseScenarioSimulationOptions['service'] = service,
+) {
   const session = createScenarioEditorSession(initial);
   const scenario = shallowRef<ScenarioDocument>(initial);
   session.subscribe(snapshot => {
@@ -76,27 +89,153 @@ function createPerlicaScenario(): ScenarioDocument {
   const scenario = createEmptyScenario('scenario:composable', '组合式函数样本');
   scenario.battle.durationFrames = 300;
 
-  scenario.tracks[0] = {
-    id: 'track:0',
-    operator: {
-      operatorSlug: perlica.slug,
-      level: 90,
-      promoted: true,
-      potential: 0,
-      trustLevel: 4,
-      skillLevels: { basicAttack: 12, battleSkill: 12, comboSkill: 12, ultimate: 12 },
-      talentStates: {},
-    },
-    weapon: null,
-    gears: { armor: null, gloves: null, accessory1: null, accessory2: null },
-    initialState: { ultimateEnergy: 0 },
-    skillCasts: [],
-  };
+  scenario.tracks[0] = createTestTrack('track:0', perlica.slug);
   return scenario;
 }
 
+function withDuration(scenario: ScenarioDocument, durationFrames: number): ScenarioDocument {
+  return { ...scenario, battle: { ...scenario.battle, durationFrames } };
+}
+
 describe('useScenarioSimulation', () => {
-  it('运行中或完成后只改节点坐标，不重算也不使结果过期', async () => {
+  it('循环分界线和终止线外平移不重算，技能压线时必须重算', async () => {
+    const initial = placeSkillGroup({
+      scenario: createPerlicaScenario(),
+      trackIndex: 0,
+      operator: perlica,
+      skillGroupKey: 'plungingAttack',
+      startFrame: 150,
+      ids: { allocate: kind => kind + ':1' },
+    }).scenario;
+    initial.battle.simulationRange = { endFrame: 120 };
+    const { result, scenario, stop } = createHarness(initial);
+    const move = (startFrame: number) => {
+      const track = initial.tracks[0]!;
+      scenario.value = {
+        ...scenario.value,
+        tracks: [
+          {
+            ...track,
+            skillCasts: track.skillCasts.map(cast => ({ ...cast, placement: { startFrame } })),
+          },
+          null,
+          null,
+          null,
+        ],
+      };
+    };
+    try {
+      await result.ensureCurrentSimulation();
+      const run = result.run.value!;
+      expect(run).not.toBeNull();
+      scenario.value = { ...initial, markers: [{ kind: 'cycleBoundary', id: 'cycle', frame: 15 }] };
+      move(121);
+      expect(result.running.value).toBe(false);
+      expect(result.run.value).toBe(run);
+      expect((await service.simulate(scenario.value, 120)).receiptEntries).toEqual(
+        run.receiptEntries,
+      );
+      move(120);
+      expect(result.running.value).toBe(true);
+      await result.ensureCurrentSimulation();
+      expect(
+        result.run.value?.receiptEntries.some(
+          e => e.event === 'SkillInputProcessed' && e.frame === 120,
+        ),
+      ).toBe(true);
+      scenario.value = {
+        ...scenario.value,
+        markers: [
+          {
+            kind: 'controlSwitch',
+            frame: 15,
+            id: 'switch',
+            owner: { scope: 'operator', trackId: 'track:0' },
+          },
+        ],
+      };
+      expect(result.running.value).toBe(true);
+    } finally {
+      stop();
+    }
+  });
+
+  it('紧邻的撤销与重做可以交换两份完整结果，显式重算和项目重置不能复用旧结果', async () => {
+    const { session, result, stop } = createHarness(createPerlicaScenario());
+    try {
+      await result.ensureCurrentSimulation();
+      const first = result.run.value;
+      session.commit(
+        'place',
+        current =>
+          placeSkillGroup({
+            scenario: current,
+            trackIndex: 0,
+            operator: perlica,
+            skillGroupKey: 'plungingAttack',
+            startFrame: 1,
+            ids: { allocate: kind => kind + ':1' },
+          }).scenario,
+      );
+      await result.ensureCurrentSimulation();
+      const second = result.run.value;
+      expect(second).not.toBe(first);
+      expect(session.undo()).toBe(true);
+      expect(result.run.value).toBe(first);
+      expect(result.stale.value).toBe(false);
+      expect(session.redo()).toBe(true);
+      expect(result.run.value).toBe(second);
+      expect(await result.simulateNow()).toBe(true);
+      expect(result.run.value).not.toBe(second);
+      session.undo();
+      await result.ensureCurrentSimulation();
+      result.resetPublication();
+      session.redo();
+      expect(result.running.value).toBe(true);
+      await result.ensureCurrentSimulation();
+      expect(result.run.value).not.toBe(second);
+    } finally {
+      stop();
+    }
+  });
+
+  it.each([
+    { length: PREVIEW_HISTORY_LIMIT, wait: PREVIEW_IDLE_MS - 1, reuse: true },
+    { length: PREVIEW_HISTORY_LIMIT, wait: PREVIEW_IDLE_MS, reuse: false },
+    { length: PREVIEW_HISTORY_LIMIT + 1, wait: 0, reuse: false },
+  ])(
+    '上次结果有 $length 条回执，$wait 毫秒后撤销，复用为 $reuse',
+    async ({ length, wait, reuse }) => {
+      vi.useFakeTimers();
+      const initial = createPerlicaScenario();
+      const simulate = vi.fn(async () => ({ receiptHistory: { length } }) as ScenarioSimulationRun);
+      const { scenario, result, stop } = createHarness(initial, {
+        simulate,
+        subscribePerformance: () => () => undefined,
+      });
+      try {
+        await result.ensureCurrentSimulation();
+        const first = result.run.value;
+        scenario.value = withDuration(initial, 280);
+        await result.ensureCurrentSimulation();
+        vi.advanceTimersByTime(wait);
+        scenario.value = initial;
+        await result.ensureCurrentSimulation();
+        expect(result.run.value === first).toBe(reuse);
+        expect(simulate).toHaveBeenCalledTimes(reuse ? 2 : 3);
+        scenario.value = { ...initial, id: 'other' };
+        await result.ensureCurrentSimulation();
+        scenario.value = initial;
+        await result.ensureCurrentSimulation();
+        expect(simulate).toHaveBeenCalledTimes(reuse ? 4 : 5);
+      } finally {
+        stop();
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it('改名、连线、折叠准备区、锁定和布局只更新展示，禁用技能必须重算', async () => {
     const initial = createPerlicaScenario();
     initial.tracks[0]!.skillCasts = [
       {
@@ -121,7 +260,7 @@ describe('useScenarioSimulation', () => {
     scope.run(() => {
       result = useScenarioSimulation({ scenario, service: fakeService, debounceMs: 10_000 });
     });
-    const move = (x: number) => {
+    const move = (x: number, disabled = false) => {
       const track = scenario.value.tracks[0]!;
       scenario.value = {
         ...scenario.value,
@@ -131,6 +270,9 @@ describe('useScenarioSimulation', () => {
             skillCasts: track.skillCasts.map(cast => ({
               ...cast,
               presentation: {
+                disabled,
+                locked: true,
+                color: '#ffcc00',
                 graph: { main: { nodePositions: { a: { x, y: 0 } }, entryPositions: {} } },
               },
             })),
@@ -148,23 +290,46 @@ describe('useScenarioSimulation', () => {
       await pending;
       expect(result.stale.value).toBe(false);
       expect(result.published.value?.scenario).toBe(scenario.value);
-      const run = result.run.value;
+      const published = result.published.value;
       move(200);
-      await nextTick();
+      scenario.value = {
+        ...scenario.value,
+        name: '演练',
+        connections: [...scenario.value.connections],
+        editor: { ...scenario.value.editor, prepExpanded: !scenario.value.editor.prepExpanded },
+      };
+      expect(await result.ensureCurrentSimulation()).toBe(true);
       expect(calls).toBe(1);
       expect(result.stale.value).toBe(false);
-      expect(result.run.value).toBe(run);
+      expect(result.published.value).toBe(published);
+      const withRange = (startFrame: number, endFrame?: number) => {
+        scenario.value = {
+          ...scenario.value,
+          battle: { ...scenario.value.battle, simulationRange: { startFrame, endFrame } },
+        };
+      };
+      withRange(5);
+      expect(result.stale.value).toBe(false);
       expect(result.published.value?.scenario).toBe(scenario.value);
+      expect(result.run.value).toBe(published?.run);
+      expect(await result.ensureCurrentSimulation()).toBe(true);
+      expect(calls).toBe(1);
+      withRange(5, 90);
+      expect(result.stale.value).toBe(true);
+      withRange(5);
+      expect(result.stale.value).toBe(false);
+      move(200, true);
+      expect(result.stale.value).toBe(true);
     } finally {
       scope.stop();
     }
   });
   it('publishes immediate results without waiting for a timer', async () => {
     const scenario = shallowRef(createPerlicaScenario());
-    const names: string[] = [];
+    const frames: number[] = [];
     const fakeService = {
       simulate: async (current: ScenarioDocument) => {
-        names.push(current.name);
+        frames.push(current.battle.durationFrames);
         return {};
       },
     } as unknown as ScenarioSimulationService;
@@ -177,14 +342,14 @@ describe('useScenarioSimulation', () => {
     )!;
     try {
       await Promise.resolve();
-      scenario.value = { ...scenario.value, name: 'first move' };
-      expect(names.at(-1)).toBe('first move');
+      scenario.value = withDuration(scenario.value, 301);
+      expect(frames.at(-1)).toBe(301);
       // 同一事件循环内密集到达的位置也不能在上一轮完成后重新进入定时器。
-      scenario.value = { ...scenario.value, name: 'latest move' };
+      scenario.value = withDuration(scenario.value, 302);
       await Promise.resolve();
       await Promise.resolve();
       expect(result.published.value?.scenario).toBe(scenario.value);
-      expect(names.at(-1)).toBe('latest move');
+      expect(frames.at(-1)).toBe(302);
     } finally {
       scope.stop();
     }
@@ -198,11 +363,11 @@ describe('useScenarioSimulation', () => {
       comboWindowDiagnostics: [],
     };
     let resolveFirst!: (value: typeof run) => void;
-    const names: string[] = [];
+    const frames: number[] = [];
     const fakeService = {
       simulate: (current: ScenarioDocument) => {
-        names.push(current.name);
-        if (names.length === 1)
+        frames.push(current.battle.durationFrames);
+        if (frames.length === 1)
           return new Promise<typeof run>(resolve => {
             resolveFirst = resolve;
           });
@@ -217,13 +382,13 @@ describe('useScenarioSimulation', () => {
       }),
     );
     try {
-      scenario.value = { ...scenario.value, name: 'intermediate' };
-      scenario.value = { ...scenario.value, name: 'latest' };
-      expect(names).toHaveLength(1);
+      scenario.value = withDuration(scenario.value, 301);
+      scenario.value = withDuration(scenario.value, 302);
+      expect(frames).toHaveLength(1);
       resolveFirst(run);
       await Promise.resolve();
-      expect(names).toHaveLength(2);
-      expect(names[1]).toBe('latest');
+      expect(frames).toHaveLength(2);
+      expect(frames[1]).toBe(302);
     } finally {
       scope.stop();
     }
@@ -320,7 +485,7 @@ describe('useScenarioSimulation', () => {
       }),
     )!;
     const first = result.simulateNow();
-    scenario.value = { ...scenario.value, name: 'moving' };
+    scenario.value = withDuration(scenario.value, 301);
     const latest = result.simulateNow();
     requests[0]!({ frame: 1 });
     expect(await first).toBe(false);
@@ -396,8 +561,8 @@ describe('useScenarioSimulation', () => {
     try {
       await result.simulateNow();
       const inFlight = result.simulateNow();
-      const finalScenario = { ...initial, name: 'edited twice' };
-      scenario.value = { ...initial, name: 'edited once' };
+      const finalScenario = withDuration(initial, 302);
+      scenario.value = withDuration(initial, 301);
       scenario.value = finalScenario;
       expect(result.running.value).toBe(true);
       expect(result.stale.value).toBe(true);
@@ -440,9 +605,9 @@ describe('useScenarioSimulation', () => {
     try {
       await waitFor(() => result.published.value !== null);
       const initialPublication = result.published.value;
-      scenario.value = { ...initial, name: 'old position' };
+      scenario.value = withDuration(initial, 301);
       await waitFor(() => calls === 2);
-      const latest = { ...initial, name: 'latest position' };
+      const latest = withDuration(initial, 302);
       scenario.value = latest;
       resolveOld(run);
       await waitFor(() => calls === 3);
@@ -453,6 +618,30 @@ describe('useScenarioSimulation', () => {
       expect(result.stale.value).toBe(false);
     } finally {
       scope.stop();
+    }
+  });
+
+  it('定义换代取消模拟时，同一方案改名后排队的刷新不能复用换代前的结果', async () => {
+    const updated = { frame: 3 };
+    const simulate = vi
+      .fn()
+      .mockResolvedValueOnce({ frame: 1 })
+      .mockRejectedValueOnce(new DOMException('缓存换代', 'AbortError'))
+      .mockResolvedValueOnce(updated);
+    const harness = createHarness(createPerlicaScenario(), {
+      simulate,
+    } as unknown as ScenarioSimulationService);
+    try {
+      await harness.result.ensureCurrentSimulation();
+      const cancelled = harness.result.simulateNow();
+      harness.scenario.value = { ...harness.scenario.value, name: '改名' };
+      const refresh = harness.result.simulateNow();
+      expect(await cancelled).toBe(false);
+      expect(await refresh).toBe(true);
+      expect(harness.result.run.value).toBe(updated);
+      expect(harness.result.stale.value).toBe(false);
+    } finally {
+      harness.stop();
     }
   });
 
@@ -479,7 +668,7 @@ describe('useScenarioSimulation', () => {
     const result = scope.run(() => useScenarioSimulation({ scenario, service: fakeService }))!;
     try {
       await waitFor(() => calls === 1 && result.running.value === false);
-      const derivedScenario = { ...initial, name: '自定义干员场景' };
+      const derivedScenario = withDuration(initial, 301);
       scenario.value = derivedScenario;
       await waitFor(() => calls === 2);
       const refreshed = result.simulateNow();
@@ -491,33 +680,6 @@ describe('useScenarioSimulation', () => {
       expect(calls).toBe(3);
       expect(result.error.value).toBeNull();
       expect(result.published.value).toEqual({ scenario: derivedScenario, run });
-    } finally {
-      scope.stop();
-    }
-  });
-
-  it('空闲时立即计算新的拖动位置，不额外等待防抖时间', async () => {
-    const initial = createPerlicaScenario();
-    const scenario = shallowRef(initial);
-    let calls = 0;
-    const fakeService = {
-      simulate: async () => {
-        calls += 1;
-        return {
-          availabilityDiagnostics: [],
-          executionDiagnostics: [],
-          comboWindowDiagnostics: [],
-        };
-      },
-    } as unknown as ScenarioSimulationService;
-    const scope = effectScope();
-    const result = scope.run(() => useScenarioSimulation({ scenario, service: fakeService }))!;
-    try {
-      await waitFor(() => calls === 1 && result.running.value === false);
-      scenario.value = { ...initial, name: 'next drag position' };
-      expect(calls).toBe(2);
-      await waitFor(() => result.running.value === false);
-      expect(result.published.value?.scenario).toBe(scenario.value);
     } finally {
       scope.stop();
     }
@@ -544,10 +706,10 @@ describe('useScenarioSimulation', () => {
       await result.simulateNow();
       const previous = result.published.value;
       fail = true;
-      scenario.value = { ...scenario.value, name: 'invalid' };
+      scenario.value = withDuration(scenario.value, 301);
       await result.simulateNow();
       expect(result.error.value).toBe('old failure');
-      scenario.value = { ...scenario.value, name: 'correcting' };
+      scenario.value = withDuration(scenario.value, 302);
       expect(result.error.value).toBeNull();
       expect(result.stale.value).toBe(true);
       expect(result.running.value).toBe(false);
@@ -586,9 +748,7 @@ describe('useScenarioSimulation', () => {
           startFrame,
         );
         const casts = placed.scenario.tracks[0]!.skillCasts;
-        const durations = projectSkillCastActualDurationFrames(
-          harness.result.run.value!.receiptEntries,
-        );
+        const { durations } = projectSkillCastTiming(harness.result.run.value!.receiptEntries);
         for (let index = 0; index < casts.length - 1; index++) {
           expect(casts[index]!.placement.startFrame! + durations.get(casts[index]!.id)!).toBe(
             casts[index + 1]!.placement.startFrame,
@@ -685,7 +845,7 @@ describe('useScenarioSimulation', () => {
         expect(firstPresentationEnd[0]!.data?.sourceCastId).toBe(first.skillCastIds[0]);
         const presentationReceipts = filterHideUiPlacementReceipts(
           entries,
-          matchingPublishedSkillCastIds(initial, initial),
+          matchPublishedSkillCasts(initial.tracks.map(trackSkillCastChains), initial.tracks).ids,
         );
         const intervals = projectHideUiPlacementIntervals(presentationReceipts);
         expect(intervals[0]?.startFrame).toBe(1);
@@ -720,6 +880,42 @@ describe('useScenarioSimulation', () => {
     },
   );
 
+  it('换装请求已发布临时面板时，撤销会重新发布原构筑', async () => {
+    const initial = createPerlicaScenario();
+    const changed = { ...initial, tracks: [...initial.tracks] as ScenarioDocument['tracks'] };
+    changed.tracks[0] = createTestTrack('track:0', arclight.slug);
+    let panel: ScenarioDocument | undefined;
+    let finish!: () => void;
+    const simulate = vi.fn(async (current: ScenarioDocument) => {
+      panel = current;
+      if (current === changed)
+        await new Promise<void>(resolve => {
+          finish = resolve;
+        });
+      return {} as ScenarioSimulationRun;
+    });
+    const scope = effectScope();
+    const scenario = shallowRef(initial);
+    const result = scope.run(() =>
+      useScenarioSimulation({
+        scenario,
+        service: { simulate, subscribePerformance: () => () => undefined },
+      }),
+    )!;
+    try {
+      await result.ensureCurrentSimulation();
+      scenario.value = changed;
+      expect(panel).toBe(changed);
+      scenario.value = initial;
+      finish();
+      expect(await result.ensureCurrentSimulation()).toBe(true);
+      expect(panel).toBe(initial);
+      expect(simulate).toHaveBeenCalledTimes(3);
+    } finally {
+      scope.stop();
+    }
+  });
+
   it('取消拖动恢复原场景后，不发布迟到的临时模拟结果', async () => {
     const initial = createPerlicaScenario();
     const scenario = shallowRef<ScenarioDocument>(initial);
@@ -745,7 +941,7 @@ describe('useScenarioSimulation', () => {
     });
     try {
       await result.simulateNow();
-      scenario.value = { ...initial, name: '拖动预览' };
+      scenario.value = withDuration(initial, 301);
       await nextTick();
       const preview = result.simulateNow();
       scenario.value = initial;
@@ -814,7 +1010,7 @@ describe('useScenarioSimulation', () => {
       await waitFor(() => result.run.value !== null);
       expect(result.stale.value).toBe(false);
 
-      scenario.value = { ...initial, name: '拖动预览' };
+      scenario.value = withDuration(initial, 301);
       await nextTick();
 
       expect(result.run.value).not.toBeNull();
@@ -940,7 +1136,7 @@ describe('useScenarioSimulation', () => {
       await result.simulateNow();
       expect(calls).toBe(1);
 
-      scenario.value = { ...initial, name: '定义与实例已原子替换' };
+      scenario.value = withDuration(initial, 301);
       await nextTick();
       await result.simulateNow();
       await nextTick();
@@ -1039,7 +1235,7 @@ describe('useScenarioSimulation', () => {
       await waitFor(() => result.published.value !== null);
       const firstSnapshot = result.published.value;
 
-      scenario.value = { ...initial, name: '后台构造的新场景' };
+      scenario.value = withDuration(initial, 301);
       await waitFor(() => calls === 2);
       expect(result.running.value).toBe(true);
       expect(result.stale.value).toBe(true);
@@ -1105,7 +1301,7 @@ describe('useScenarioSimulation', () => {
       const castId = cast?.id ?? 'missing';
       expect(result.diagnosticsByCastId.value.get(castId)).toEqual(['resourceUnavailable']);
       const previous = result.published.value;
-      scenario.value = { ...scenario.value, name: 'edited' };
+      scenario.value = withDuration(scenario.value, 301);
       // 警告与其他模拟组件一起保留，避免等待期间消失后又出现。
       expect(result.stale.value).toBe(true);
       expect(result.diagnosticsByCastId.value.get(castId)).toEqual(['resourceUnavailable']);

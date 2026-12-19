@@ -2,25 +2,28 @@
  * 解释用户手动建立的技能顺序链。链保留每项释放身份，不等同于游戏定义中的技能组。
  * 这里只解析引用与显示起点；实际接续边界由模拟提供，任何估计或模拟帧都不写回存档。
  */
-import type { ScenarioDocument, SkillCastDocument } from './schema';
+import type { ScenarioDocument, SkillCastDocument, TrackDocument } from './schema';
 
 /** 作者输入确定的初始化帧；准备区的显示长度不会凭空增加战斗历史。 */
 export function resolveScenarioInitialFrame(scenario: ScenarioDocument): number {
-  return Math.min(
-    0,
-    ...scenario.tracks.flatMap(track =>
-      track === null
-        ? []
-        : [
-            ...getSkillCastPlacementChains(track.skillCasts)
-              .filter(chain => chain.casts.some(cast => !cast.presentation?.disabled))
-              .map(chain => chain.anchor.placement.startFrame!),
-          ],
-    ),
-    ...scenario.markers
-      .filter(m => m.kind === 'controlSwitch' || m.kind === 'dodge' || m.kind === 'consumableUse')
-      .map(m => m.frame),
-  );
+  let firstFrame = 0;
+  for (const track of scenario.tracks) {
+    for (const { anchor, casts } of trackSkillCastChains(track)) {
+      if (casts.some(cast => !cast.presentation?.disabled)) {
+        firstFrame = Math.min(firstFrame, anchor.placement.startFrame!);
+      }
+    }
+  }
+  for (const marker of scenario.markers) {
+    if (
+      marker.kind === 'controlSwitch' ||
+      marker.kind === 'dodge' ||
+      marker.kind === 'consumableUse'
+    ) {
+      firstFrame = Math.min(firstFrame, marker.frame);
+    }
+  }
+  return firstFrame;
 }
 
 export interface SkillCastPlacementChain<
@@ -43,7 +46,7 @@ export function getSkillCastPlacementChains<
   for (const cast of casts) {
     const previous = cast.placement.afterCastId;
     if (previous === undefined) {
-      if (!Number.isInteger(cast.placement.startFrame))
+      if (!Number.isSafeInteger(cast.placement.startFrame))
         throw new Error(`skill cast '${cast.id}' must have an integer start frame`);
       continue;
     }
@@ -71,6 +74,10 @@ export function getSkillCastPlacementChains<
   return [...new Set(casts.map(cast => chainByCast.get(cast.id)!))];
 }
 
+export function trackSkillCastChains(track: TrackDocument | null | undefined) {
+  return getSkillCastPlacementChains(track?.skillCasts ?? []);
+}
+
 export function getSkillCastPlacementAnchor(
   casts: readonly SkillCastDocument[],
   castId: string,
@@ -84,12 +91,12 @@ export function getSkillCastPlacementAnchor(
 
 /** 实际起点优先；尚无实际结果时按前项宽度估计，禁用项不占时间，零宽启用项至少占一帧。 */
 export function resolveSkillCastStartFrames(
-  casts: readonly SkillCastDocument[],
+  chains: readonly SkillCastPlacementChain[],
   durationFrames: (cast: SkillCastDocument) => number,
   actualStartFrames?: ReadonlyMap<string, number>,
 ): Map<string, number> {
   const starts = new Map<string, number>();
-  for (const chain of getSkillCastPlacementChains(casts)) {
+  for (const chain of chains) {
     let next = chain.anchor.placement.startFrame!;
     for (const cast of chain.casts) {
       const start = actualStartFrames?.get(cast.id) ?? next;

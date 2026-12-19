@@ -1,7 +1,10 @@
 <script setup lang="ts">
-import TimelineInspectorHeader from './TimelineInspectorHeader.vue';
+import { formatFrameSeconds } from '../timeFormatting';
+import { useTimelineEditorAccess } from '@/ui/timeline/timelineEditorAccess';
+import TimelineInspectorFrame from './TimelineInspectorFrame.vue';
+import type { TimelineItem } from './timelineItems';
+import TimelinePanelHeader from '../components/TimelinePanelHeader.vue';
 import { computed } from 'vue';
-import type { OperatorDefinition } from '../../../../packages/game-data-contract/src/operators';
 import { useI18n } from 'vue-i18n';
 import {
   EaButton,
@@ -14,11 +17,17 @@ import {
   EaNumberInput,
   EaPlusIcon,
   EaSelect,
-  type EaSelectValue,
 } from '../../../design-system/index';
 import type { SkillDefinition } from '../../../core/game-data/operatorDefinition';
-import { PROJECT_FPS, type SkillCastDocument } from '../../../core/project/schema';
-import { connectionPortI18nKey, type TimelineConnectionPort } from './timelineConnections';
+import type { SkillCastDocument } from '../../../core/project/schema';
+import {
+  connectionPorts,
+  connectionPortI18nKey,
+  isTimelineConnectionPort,
+  type TimelineConnectionPort,
+  type UpdateTimelineConnectionInput,
+} from './timelineConnections';
+import type { SkillCastPresentationChange } from './timelineDocumentCommands';
 
 const isDev = import.meta.env.DEV;
 
@@ -30,19 +39,12 @@ interface InspectorConnection {
   readonly toPort: TimelineConnectionPort;
 }
 
-interface InspectorConnectionPatch {
-  readonly fromPort?: TimelineConnectionPort;
-  readonly toPort?: TimelineConnectionPort;
-}
-
 const props = defineProps<{
   cast: SkillCastDocument | null;
   label: string;
   currentDefinition: SkillDefinition | null;
-  operatorDefinition?: OperatorDefinition;
   skillLevel: number;
-  minimumFrame: number;
-  maximumFrame: number;
+  item: TimelineItem | null;
   connections: readonly InspectorConnection[];
   connectionDragging: boolean;
   /** 后续成员仅展示已发布的实际输入帧，不允许写入独立开始帧。 */
@@ -50,77 +52,68 @@ const props = defineProps<{
   /** 已发布模拟结果中的块宽，包含起跳等复合输入阶段及时间膨胀。 */
   actualDurationFrames?: number;
   grouped?: boolean;
-  inputReadOnly?: boolean;
 }>();
 
 const emit = defineEmits<{
   setInitialBlackboard: [value: Readonly<Record<string, number>>];
   setRandomSeed: [seed: number | null];
   rollRandomSeed: [];
-  setStartFrame: [frame: number];
-  setLocked: [locked: boolean];
-  setDisabled: [disabled: boolean];
-  setColor: [color: string | null];
+  setFrame: [frame: number];
+  setPresentation: [change: SkillCastPresentationChange];
   beginConnection: [];
   removeConnection: [connectionId: string];
-  updateConnection: [connectionId: string, patch: InspectorConnectionPatch];
+  updateConnection: [connectionId: string, patch: UpdateTimelineConnectionInput];
   dissolveGroup: [];
   editGraph: [];
   executionTrace: [];
 }>();
 
+const { scenarioReadOnly } = useTimelineEditorAccess();
 const { t } = useI18n({ useScope: 'global' });
-const connectionPorts: readonly TimelineConnectionPort[] = [
-  'right',
-  'left',
-  'top',
-  'bottom',
-  'top-right',
-  'bottom-right',
-  'top-left',
-  'bottom-left',
-];
-const skillDuration = computed(() =>
-  props.currentDefinition === null
-    ? null
-    : `${Number(((props.actualDurationFrames ?? props.currentDefinition.timelineBlockFrames) / PROJECT_FPS).toFixed(2))}s`,
-);
-const skillCooldown = computed(() => {
-  const frames = props.currentDefinition?.cooldownFrames;
-  if (frames === undefined) return null;
-  const value = Array.isArray(frames) ? frames[props.skillLevel - 1] : frames;
-  return value === undefined ? null : `${Number((value / PROJECT_FPS).toFixed(2))}s`;
-});
-const skillCosts = computed(() =>
-  (props.currentDefinition?.costs ?? []).flatMap((cost, index) => {
-    const amount = Array.isArray(cost.value) ? cost.value[props.skillLevel - 1] : cost.value;
-    return amount === undefined
-      ? []
-      : [
-          {
-            index,
-            label: t(`propertiesPanel.labels.${cost.resource === 'sp' ? 'spCost' : 'gaugeCost'}`),
-            amount,
-          },
-        ];
-  }),
+const endpoints = [
+  { field: 'fromPort', label: 'propertiesPanel.connections.outPort' },
+  { field: 'toPort', label: 'propertiesPanel.connections.inPort' },
+] as const;
+const portOptions = computed(() =>
+  connectionPorts.map(value => ({ value, label: t(connectionPortI18nKey(value)) })),
 );
 
-function connectionPort(value: EaSelectValue | EaSelectValue[]): TimelineConnectionPort {
-  return String(value) as TimelineConnectionPort;
+function setPort(id: string, field: 'fromPort' | 'toPort', value: unknown): void {
+  if (isTimelineConnectionPort(value)) emit('updateConnection', id, { [field]: value });
 }
 
-function connectionPortLabel(port: TimelineConnectionPort): string {
-  return t(connectionPortI18nKey(port));
+function atSkillLevel(value: number | readonly number[] | undefined) {
+  return typeof value === 'number' ? value : value?.[props.skillLevel - 1];
 }
-
-function commitStartFrame(value: number | undefined): void {
-  if (props.cast?.placement.afterCastId !== undefined) return;
-  const frame = Number(value);
-  if (Number.isInteger(frame) && frame >= props.minimumFrame && frame <= props.maximumFrame) {
-    emit('setStartFrame', frame);
+const skillDetails = computed(() => {
+  const skill = props.currentDefinition;
+  if (!skill) return [];
+  const rows: { label: string; value: number | string }[] = [
+    {
+      label: t('timeline.inspector.labels.duration'),
+      value: formatFrameSeconds(props.actualDurationFrames ?? skill.timelineBlockFrames, 'compact'),
+    },
+  ];
+  const cooldown = atSkillLevel(skill.cooldownFrames);
+  if (cooldown !== undefined)
+    rows.push({
+      label: t('timeline.inspector.labels.cooldown'),
+      value: formatFrameSeconds(cooldown, 'compact'),
+    });
+  for (const cost of skill.costs ?? []) {
+    const value = atSkillLevel(cost.value);
+    if (value !== undefined)
+      rows.push({
+        label: t(
+          cost.resource === 'sp'
+            ? 'propertiesPanel.labels.spCost'
+            : 'propertiesPanel.labels.gaugeCost',
+        ),
+        value,
+      });
   }
-}
+  return rows;
+});
 
 function commitRandomSeed(value: number | undefined): void {
   if (value === undefined) {
@@ -132,7 +125,7 @@ function commitRandomSeed(value: number | undefined): void {
 const initialFields = computed(() =>
   Object.entries(props.currentDefinition?.blackboard ?? {}).map(([key, value]) => ({
     key,
-    value: typeof value === 'number' ? value : value[props.skillLevel - 1],
+    value: atSkillLevel(value),
   })),
 );
 function setInitialValue(key: string, value: number | undefined) {
@@ -147,23 +140,17 @@ function setInitialValue(key: string, value: number | undefined) {
 
 <template>
   <section class="properties-panel">
-    <TimelineInspectorHeader>{{ cast === null ? t('propertiesPanel.noSelection') : label }}</TimelineInspectorHeader>
+    <TimelinePanelHeader>{{
+      cast === null ? t('propertiesPanel.noSelection') : label
+    }}</TimelinePanelHeader>
 
     <div v-if="cast !== null" class="scrollable-content">
       <section class="section-container">
         <div class="panel-tag-mini">{{ t('timeline.inspector.sections.basic') }}</div>
         <div class="attribute-grid">
-          <div v-if="skillDuration !== null" class="form-group">
-            <span>{{ t('timeline.inspector.labels.duration') }}</span>
-            <div class="ea-readonly-value ea-readonly-value--compact">{{ skillDuration }}</div>
-          </div>
-          <div v-if="skillCooldown !== null" class="form-group">
-            <span>{{ t('timeline.inspector.labels.cooldown') }}</span>
-            <div class="ea-readonly-value ea-readonly-value--compact">{{ skillCooldown }}</div>
-          </div>
-          <div v-for="cost in skillCosts" :key="cost.index" class="form-group">
-            <span>{{ cost.label }}</span>
-            <div class="ea-readonly-value ea-readonly-value--compact">{{ cost.amount }}</div>
+          <div v-for="(row, index) in skillDetails" :key="index" class="form-group">
+            <span>{{ row.label }}</span>
+            <div class="ea-readonly-value ea-readonly-value--compact">{{ row.value }}</div>
           </div>
           <div v-if="cast.placement.afterCastId !== undefined" class="form-group">
             <span>{{ t('timeline.inspector.labels.startFrame') }}</span>
@@ -176,25 +163,19 @@ function setInitialValue(key: string, value: number | undefined) {
                 : t('timeline.continuousGroup.actualStartFrame', { frame: actualStartFrame })
             }}</small>
           </div>
-          <label v-else class="form-group">
+          <label v-else-if="item" class="form-group">
             <span>{{ t('timeline.inspector.labels.startFrame') }}</span>
-            <EaNumberInput
+            <TimelineInspectorFrame
               class="number-field"
-              :min="minimumFrame"
-              :max="maximumFrame"
-              :step="1"
-              controls-position="right"
-              size="sm"
-              :model-value="cast.placement.startFrame"
-              @change="commitStartFrame"
-              :disabled="inputReadOnly || cast.presentation?.locked"
+              :item="item"
+              @change="$emit('setFrame', $event)"
             />
           </label>
           <EaButton
+            :disabled="scenarioReadOnly"
             v-if="grouped"
             variant="ghost"
             size="sm"
-            :disabled="inputReadOnly"
             @click="$emit('dissolveGroup')"
           >
             {{ t('timeline.continuousGroup.dissolve') }}
@@ -209,6 +190,7 @@ function setInitialValue(key: string, value: number | undefined) {
             <span>{{ t('timeline.random.castSeed') }}</span>
             <div class="random-seed-row">
               <EaNumberInput
+                :disabled="scenarioReadOnly"
                 class="number-field"
                 :min="0"
                 :max="0xffffffff"
@@ -218,26 +200,25 @@ function setInitialValue(key: string, value: number | undefined) {
                 :model-value="cast.simulationInputs?.randomSeed"
                 :placeholder="t('timeline.random.useGlobalSeed')"
                 @change="commitRandomSeed"
-                :disabled="inputReadOnly"
               />
               <div class="inline-actions">
                 <EaButton
+                  :disabled="scenarioReadOnly"
                   size="sm"
                   icon-only
                   type="button"
                   :title="t('timeline.random.roll')"
                   :aria-label="t('timeline.random.roll')"
                   @click="$emit('rollRandomSeed')"
-                  :disabled="inputReadOnly"
                 >
                   <EaDiceIcon />
                 </EaButton>
                 <EaButton
+                  :disabled="scenarioReadOnly"
                   v-if="cast.simulationInputs?.randomSeed !== undefined"
                   size="sm"
                   type="button"
                   @click="$emit('setRandomSeed', null)"
-                  :disabled="inputReadOnly"
                 >
                   {{ t('battleLog.ui.clear') }}
                 </EaButton>
@@ -249,7 +230,7 @@ function setInitialValue(key: string, value: number | undefined) {
             v-if="isDev"
             class="attribute-grid__wide"
             size="sm"
-            :disabled="inputReadOnly || currentDefinition === null"
+            :disabled="scenarioReadOnly || currentDefinition === null"
             @click="$emit('editGraph')"
             >{{ t('actionGraphEditor.open') }}</EaButton
           >
@@ -269,17 +250,17 @@ function setInitialValue(key: string, value: number | undefined) {
           <div v-for="field in initialFields" :key="field.key" class="form-group">
             <span :title="field.key">{{ field.key }}</span>
             <EaNumberInput
+              :disabled="scenarioReadOnly"
               size="sm"
               controls-position="right"
-              :disabled="inputReadOnly"
               :model-value="cast.simulationInputs?.initialBlackboard?.[field.key] ?? field.value"
               :step="0.01"
               @update:model-value="setInitialValue(field.key, $event)"
             />
             <EaButton
+              :disabled="scenarioReadOnly"
               v-if="Object.hasOwn(cast.simulationInputs?.initialBlackboard ?? {}, field.key)"
               size="sm"
-              :disabled="inputReadOnly"
               @click="setInitialValue(field.key, undefined)"
             >
               {{ t('battleLog.ui.clear') }}
@@ -292,17 +273,18 @@ function setInitialValue(key: string, value: number | undefined) {
         <div class="presentation-settings">
           <div class="presentation-toggle-row">
             <EaCheckbox
+              :disabled="scenarioReadOnly"
               class="presentation-toggle"
               :model-value="cast.presentation?.locked ?? false"
-              @change="$emit('setLocked', $event)"
+              @change="$emit('setPresentation', { field: 'locked', value: $event })"
             >
               {{ t('timeline.inspector.labels.locked') }}
             </EaCheckbox>
             <EaCheckbox
+              :disabled="scenarioReadOnly"
               class="presentation-toggle"
               :model-value="cast.presentation?.disabled ?? false"
-              @change="$emit('setDisabled', $event)"
-              :disabled="inputReadOnly"
+              @change="$emit('setPresentation', { field: 'disabled', value: $event })"
             >
               {{ t('timeline.inspector.labels.disabled') }}
             </EaCheckbox>
@@ -311,9 +293,10 @@ function setInitialValue(key: string, value: number | undefined) {
             <span>{{ t('timeline.inspector.labels.color') }}</span>
             <code>{{ cast.presentation?.color ?? t('common.default') }}</code>
             <EaColorPicker
+              :disabled="scenarioReadOnly"
               :label="t('timeline.inspector.labels.color')"
               :model-value="cast.presentation?.color ?? '#8c8c8c'"
-              @change="$emit('setColor', $event)"
+              @change="$emit('setPresentation', { field: 'color', value: $event })"
             />
             <EaButton
               variant="ghost"
@@ -323,8 +306,8 @@ function setInitialValue(key: string, value: number | undefined) {
               class="presentation-color__clear"
               :title="t('battleLog.ui.clear')"
               :aria-label="t('battleLog.ui.clear')"
-              :disabled="!cast.presentation?.color"
-              @click="$emit('setColor', null)"
+              :disabled="scenarioReadOnly || !cast.presentation?.color"
+              @click="$emit('setPresentation', { field: 'color', value: null })"
             >
               <EaCloseIcon :size="12" />
             </EaButton>
@@ -339,6 +322,7 @@ function setInitialValue(key: string, value: number | undefined) {
             {{ t('propertiesPanel.connections.currentCount') }}: {{ connections.length }}
           </span>
           <EaButton
+            :disabled="scenarioReadOnly"
             variant="primary"
             size="sm"
             type="button"
@@ -378,6 +362,7 @@ function setInitialValue(key: string, value: number | undefined) {
                 connection.outgoing ? connection.otherLabel : label
               }}</span>
               <EaButton
+                :disabled="scenarioReadOnly"
                 variant="ghost"
                 size="sm"
                 icon-only
@@ -391,32 +376,15 @@ function setInitialValue(key: string, value: number | undefined) {
               </EaButton>
             </div>
             <div class="connection-ports">
-              <label>
-                <span>{{ t('propertiesPanel.connections.outPort') }}</span>
+              <label v-for="endpoint in endpoints" :key="endpoint.field">
+                <span>{{ t(endpoint.label) }}</span>
                 <EaSelect
+                  :disabled="scenarioReadOnly"
                   size="sm"
                   variant="inline"
-                  :model-value="connection.fromPort"
-                  :options="
-                    connectionPorts.map(port => ({ value: port, label: connectionPortLabel(port) }))
-                  "
-                  @change="
-                    $emit('updateConnection', connection.id, { fromPort: connectionPort($event) })
-                  "
-                />
-              </label>
-              <label>
-                <span>{{ t('propertiesPanel.connections.inPort') }}</span>
-                <EaSelect
-                  size="sm"
-                  variant="inline"
-                  :model-value="connection.toPort"
-                  :options="
-                    connectionPorts.map(port => ({ value: port, label: connectionPortLabel(port) }))
-                  "
-                  @change="
-                    $emit('updateConnection', connection.id, { toPort: connectionPort($event) })
-                  "
+                  :model-value="connection[endpoint.field]"
+                  :options="portOptions"
+                  @change="setPort(connection.id, endpoint.field, $event)"
                 />
               </label>
             </div>
@@ -434,7 +402,7 @@ function setInitialValue(key: string, value: number | undefined) {
   display: flex;
   flex-direction: column;
   gap: var(--ea-space-3);
-  padding: var(--ea-space-3);
+  padding: var(--ea-space-4);
   overflow-y: auto;
   scrollbar-width: none;
   background: var(--ea-workbench-panel);
@@ -457,6 +425,16 @@ function setInitialValue(key: string, value: number | undefined) {
   border: 1px solid color-mix(in srgb, var(--ea-fg) 10%, transparent);
   border-left: 3px solid color-mix(in srgb, var(--ea-fg) 20%, transparent);
   background: var(--ea-fill-soft);
+}
+
+html[data-theme='light'] .section-container {
+  border-color: var(--ea-border-soft);
+  border-left-color: var(--ea-primary-border);
+}
+
+html[data-theme='light'] .panel-tag-mini {
+  color: var(--ea-fg-secondary);
+  background: var(--ea-workbench-panel);
 }
 
 .empty-hint {

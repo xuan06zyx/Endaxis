@@ -1,3 +1,5 @@
+import type { AbilityEvent } from '../../../../packages/game-data-contract/src/abilityEvents';
+import type { BuffLifecycleOperationSource } from './buffOperationExecutor';
 import type { BuffFinishContext } from './combatBuffs';
 import type { EnemyPartTransferInfo } from '../state/foundationState';
 import type { CombatSemanticEventRuntime } from '../events/combatSemanticEventRuntime';
@@ -27,23 +29,16 @@ import {
 import type {
   CompiledTimelineAction,
   ResolvedActionSequence,
-  ResolvedSkillBuffAbilityEventResponse,
-  ResolvedSkillBuffIgniteEventResponse,
-  ResolvedSkillBuffLifecycleSequences,
+  ResolvedSkillBuffDefinition,
 } from '../../compiler/combatProgram';
 import type { RuntimeTargetRef } from '../../game-data/logicalAbilityEntity';
 import { singleTargetList, runtimeTargetFromEntityId } from '../../game-data/logicalAbilityEntity';
 import type { SkillBuffSlotReplacement } from '../../game-data/operatorDefinition';
 import { RuntimeTargetContext } from '../abilities/runtimeTargetContext';
-import type { CombatActionExecution as ActionSequence } from '../actions/actionGraphExecution';
+import type { ActionGraphExecution } from '../actions/actionGraphExecution';
 import { CombatActionSequenceRuntime } from '../actions/combatActionSequenceRuntime';
-import type { CombatExecutionContext } from '../actions/combatStep';
-import {
-  DamageCalculationSnapshotProgram,
-  DamageCalculationSnapshots,
-} from '../damage/damageCalculationSnapshots';
 import { createDamageModifierCondition } from '../damage/damageModifierSequenceRuntime';
-import type { AbilityEventRuntimeActionContext } from '../events/abilityEventActionContext';
+import type { RegisterAbilityResponse } from '../events/abilityEventResponseContext';
 import type { AbilityEventRegistration } from '../events/abilityEventDispatcher';
 import { withAbilityEventResponseContext } from '../events/abilityEventResponseContext';
 import type { CombatAbilityEvent } from '../events/combatAbilityEvent';
@@ -52,13 +47,8 @@ import type {
   CombatOperationExecutor,
   ProjectileRuntimeDependencies,
 } from '../skills/skillRuntime';
-import {
-  createCombatOperationHostState,
-  type CombatOperationHostState,
-} from '../state/actionState';
 import type {
   AbilityEventSubscriptionReference,
-  AbilityResponseEventName,
   CombatSkillCastInfo,
 } from '../state/foundationState';
 import { COMBAT_FRAMES_PER_SECOND } from '../time/combatClock';
@@ -70,13 +60,9 @@ import type {
   CombatBuffDefinition,
 } from './combatBuffs';
 
-export interface BuffAbilityEventRegistration extends AbilityEventRegistration {
-  readonly subscriptions?: readonly AbilityEventSubscriptionReference[];
-}
-
 /** 同一生命周期事件中的原生序列各自执行，返回值不影响其他序列。 */
 class BuffActionSequences {
-  readonly #sequences: readonly ActionSequence[];
+  readonly #sequences: readonly ActionGraphExecution[];
   readonly runtimeState: ActionSequenceState[];
 
   constructor(
@@ -93,47 +79,35 @@ class BuffActionSequences {
     this.runtimeState = this.#sequences.map(sequence => sequence.runtimeState);
   }
 
-  executeInstant(context: CombatExecutionContext): void {
-    for (const sequence of this.#sequences) sequence.executeInstant(context);
+  executeInstant(): void {
+    for (const sequence of this.#sequences) sequence.executeInstant();
   }
 
-  tryExecute(context: CombatExecutionContext): void {
-    for (const sequence of this.#sequences) sequence.tryExecute(context);
+  tryExecute(): void {
+    for (const sequence of this.#sequences) sequence.tryExecute();
   }
 
-  tick(deltaTime: number, context: CombatExecutionContext): void {
-    for (const sequence of this.#sequences) sequence.tick(deltaTime, context);
+  tick(deltaTime: number): void {
+    for (const sequence of this.#sequences) sequence.tick(deltaTime);
   }
 
-  end(context: CombatExecutionContext): void {
-    for (const sequence of this.#sequences) sequence.end(context);
+  end(): void {
+    for (const sequence of this.#sequences) sequence.end();
   }
 
-  reset(context: CombatExecutionContext): void {
-    for (const sequence of this.#sequences) sequence.reset(context);
+  reset(): void {
+    for (const sequence of this.#sequences) sequence.reset();
   }
 }
 
-/** 由 Buff 所有者环境提供的事件注册端口，避免生命周期层依赖具体伤害环境。 */
-export type RegisterBuffAbilityEventAction = (
-  event: AbilityResponseEventName,
-  priority: number,
-  handle: (
-    published: CombatAbilityEvent<AbilityResponseEventName>,
-    actionContext?: AbilityEventRuntimeActionContext,
-  ) => void,
-  subscriptions?: readonly AbilityEventSubscriptionReference[],
-) => BuffAbilityEventRegistration;
-
 /** 原生 RegisterEvent 回调阶段；不进入 SequenceAction 优先级队列。 */
 export type RegisterBuffAbilityEventCallback = (
-  event: AbilityResponseEventName,
-  handle: (published: CombatAbilityEvent<AbilityResponseEventName>) => void,
+  event: AbilityEvent,
+  handle: (published: CombatAbilityEvent) => void,
   subscriptions?: readonly AbilityEventSubscriptionReference[],
-) => BuffAbilityEventRegistration;
+) => AbilityEventRegistration;
 
 class BuffScheduledSequenceAction<Key extends string> implements BuffDuringEnableAction<Key> {
-  readonly #context: CombatExecutionContext = {};
   readonly #actions: readonly CompiledTimelineAction[];
   readonly #runtimeFor: (buff: CombatBuff<Key>) => CombatActionSequenceRuntime;
   #timeline: TimelineActionProcessor | null = null;
@@ -192,19 +166,19 @@ class BuffScheduledSequenceAction<Key extends string> implements BuffDuringEnabl
     this.#state.passedFrames = 0;
     this.#state.timeline = this.#timeline.runtimeState;
     buff.runtimeState.actionHost!.scheduled = this.#state;
-    this.#timeline.reset(this.#context);
-    this.#timeline.tick(0, 0, this.#context);
+    this.#timeline.reset();
+    this.#timeline.tick(0, 0);
     return true;
   }
 
   tick(deltaTime: number): void {
     if (this.#timeline === null || this.#timeline.isComplete) return;
     this.#state.passedFrames += deltaTime * COMBAT_FRAMES_PER_SECOND;
-    this.#timeline.tick(this.#state.passedFrames, deltaTime, this.#context);
+    this.#timeline.tick(this.#state.passedFrames, deltaTime);
   }
 
   end(): void {
-    this.#timeline?.end(this.#state.passedFrames, this.#context);
+    this.#timeline?.end(this.#state.passedFrames);
   }
 
   reset(): void {
@@ -220,15 +194,10 @@ class BuffSkillSlotReplacementAction<Key extends string> implements BuffDuringEn
   constructor(
     readonly replacements: readonly SkillBuffSlotReplacement[],
     readonly resolveOperations: (buff: CombatBuff<Key>) => CombatOperationExecutor,
-    readonly ensureActionHost: (buff: CombatBuff<Key>) => void,
   ) {}
 
   createRuntimeInstance(): BuffDuringEnableAction<Key> {
-    return new BuffSkillSlotReplacementAction(
-      this.replacements,
-      this.resolveOperations,
-      this.ensureActionHost,
-    );
+    return new BuffSkillSlotReplacementAction(this.replacements, this.resolveOperations);
   }
 
   bindRestored(buff: CombatBuff<Key>): void {
@@ -245,7 +214,6 @@ class BuffSkillSlotReplacementAction<Key extends string> implements BuffDuringEn
   tryExecute(buff: CombatBuff<Key>): boolean {
     if (this.#active)
       throw new Error(`buff '${buff.definition.id}' skill slots are already replaced`);
-    this.ensureActionHost(buff);
     const operations = this.resolveOperations(buff);
     let applied = 0;
     try {
@@ -355,59 +323,79 @@ export type BindRestoredSkillAffixObjectReference = (
   release: () => void,
 ) => { dispose(): void };
 
-export interface BuffModifierConditions {
-  readonly damage?: readonly (ResolvedActionSequence | undefined)[];
-  readonly heal?: readonly (ResolvedActionSequence | undefined)[];
-  readonly poise?: readonly (ResolvedActionSequence | undefined)[];
+type BuffLifecycleProgram = Pick<
+  ResolvedSkillBuffDefinition,
+  | 'lifecycleSequences'
+  | 'abilityEventResponses'
+  | 'scheduledSequences'
+  | 'igniteEventResponses'
+  | 'skillSlotReplacements'
+  | 'damageModifiers'
+  | 'healModifiers'
+  | 'poiseModifiers'
+>;
+
+/** 由 Buff 的宿主提供。编译后的动作可复用，事件、目标和恢复登记只对当前战斗有效。 */
+export interface BuffLifecycleBindings {
+  readonly currentTarget?: RuntimeTargetRef;
+  readonly registerAbilityEventAction?: RegisterAbilityResponse;
+  readonly registerAbilityEventCallback?: RegisterBuffAbilityEventCallback;
+  readonly registerPostSkillCastRequest?: RegisterPostSkillCastRequest;
+  readonly resolveProjectileRuntimeDependencies?: (
+    definitionOwnerId: string,
+  ) => ProjectileRuntimeDependencies;
+  readonly bindRestoredSkillAffixObjectReference?: BindRestoredSkillAffixObjectReference;
+  readonly resolveCombatSemanticEvents?: () => CombatSemanticEventRuntime | undefined;
 }
 
-/** 元素异常的内置生命周期仍由语义动作驱动；条件图使用同一 Buff 动作宿主与恢复机制。 */
-export function attachBuffModifierSequences<Key extends string>(
-  definition: CombatBuffDefinition<Key>,
-  conditions: BuffModifierConditions,
-  resolveOperations: Parameters<typeof attachBuffLifecycleSequences<Key>>[2],
-): CombatBuffDefinition<Key> {
-  const { actions, ...base } = definition;
-  const bound = attachBuffLifecycleSequences(
-    base,
-    {},
-    resolveOperations,
-    undefined,
-    [],
-    undefined,
-    [],
-    [],
-    [],
-    conditions,
-  );
-  return { ...bound, actions };
+export type ResolveBuffOperations<Key extends string> = (
+  buff: CombatBuff<Key>,
+  actionSourceId: string,
+  skillCastInfo: CombatSkillCastInfo | null,
+) => CombatOperationExecutor;
+
+/** 点燃可以改变动作来源和施法身份，定义归属与宿主始终取自同一实例。 */
+export function bindBuffOperations<Key extends string>(
+  resolve: ((source: BuffLifecycleOperationSource) => CombatOperationExecutor) | undefined,
+): ResolveBuffOperations<Key> {
+  return (buff, sourceId, skillCastInfo) => {
+    if (!resolve)
+      throw new Error(`buff '${buff.definition.id}' lifecycle operation chain is not configured`);
+    return resolve({
+      ownerId: buff.owner.ownerId,
+      sourceId,
+      definitionOwnerId: buff.definitionOwnerId,
+      sourceActionId: buff.sourceActionId,
+      skillCastInfo,
+    });
+  };
 }
 
 /** 为一份已编译 Buff 定义安装同步生命周期序列。 */
 export function attachBuffLifecycleSequences<Key extends string>(
   definition: CombatBuffDefinition<Key>,
-  sequences: ResolvedSkillBuffLifecycleSequences,
-  resolveOperations: (
-    buff: CombatBuff<Key>,
-    actionSourceId?: string,
-    skillCastInfo?: CombatSkillCastInfo | null,
-    operationState?: CombatOperationHostState,
-  ) => CombatOperationExecutor,
-  currentTarget?: RuntimeTargetRef,
-  abilityEventResponses: readonly ResolvedSkillBuffAbilityEventResponse[] = [],
-  registerAbilityEventAction?: RegisterBuffAbilityEventAction,
-  scheduledSequences: readonly CompiledTimelineAction[] = [],
-  igniteEventResponses: readonly ResolvedSkillBuffIgniteEventResponse[] = [],
-  skillSlotReplacements: readonly SkillBuffSlotReplacement[] = [],
-  modifierConditions: BuffModifierConditions = {},
-  registerAbilityEventCallback?: RegisterBuffAbilityEventCallback,
-  registerPostSkillCastRequest?: RegisterPostSkillCastRequest,
-  resolveProjectileRuntimeDependencies?: (
-    definitionOwnerId: string,
-  ) => ProjectileRuntimeDependencies,
-  bindRestoredSkillAffixObjectReference?: BindRestoredSkillAffixObjectReference,
-  semanticEvents?: CombatSemanticEventRuntime,
+  {
+    lifecycleSequences: sequences = {},
+    abilityEventResponses = [],
+    scheduledSequences = [],
+    igniteEventResponses = [],
+    skillSlotReplacements = [],
+    damageModifiers,
+    healModifiers,
+    poiseModifiers,
+  }: BuffLifecycleProgram,
+  resolveOperations: ResolveBuffOperations<Key>,
+  {
+    currentTarget,
+    registerAbilityEventAction,
+    registerAbilityEventCallback,
+    registerPostSkillCastRequest,
+    resolveProjectileRuntimeDependencies,
+    bindRestoredSkillAffixObjectReference,
+    resolveCombatSemanticEvents,
+  }: BuffLifecycleBindings = {},
 ): CombatBuffDefinition<Key> {
+  const semanticEvents = resolveCombatSemanticEvents?.();
   if (definition.actions !== undefined) {
     throw new Error(
       `buff '${definition.id}' cannot mix legacy lifecycle actions with ordered lifecycle sequences`,
@@ -417,7 +405,7 @@ export function attachBuffLifecycleSequences<Key extends string>(
   const runtimes = new WeakMap<CombatBuff<Key>, CombatActionSequenceRuntime>();
   // OnIgnite 的同步临时环境，不写入可恢复的 Buff 状态。
   const ignitePartTransfers = new WeakMap<CombatBuff<Key>, EnemyPartTransferInfo>();
-  const eventRegistrations = new WeakMap<CombatBuff<Key>, BuffAbilityEventRegistration[]>();
+  const eventRegistrations = new WeakMap<CombatBuff<Key>, AbilityEventRegistration[]>();
   const activeEnableSequences = new WeakMap<CombatBuff<Key>, BuffActionSequences>();
   const triggerSequences = new WeakMap<CombatBuff<Key>, BuffActionSequences>();
   interface SkillAffixBinding {
@@ -425,7 +413,6 @@ export function attachBuffLifecycleSequences<Key extends string>(
     bindObjectReferences(): void;
   }
   const affixBindings = new WeakMap<CombatBuff<Key>, Map<number, SkillAffixBinding>>();
-  const damageSnapshotProgram = new DamageCalculationSnapshotProgram();
   const bindSkillAffixState = (
     buff: CombatBuff<Key>,
     state: SkillAffixState,
@@ -482,7 +469,7 @@ export function attachBuffLifecycleSequences<Key extends string>(
       // Native SkillAffix._DecreaseRefCount ends with Other and an empty cast context.
       if (buff.finish('other', null)) registration.dispose();
     };
-    const handle = (published: CombatAbilityEvent<AbilityResponseEventName>) => {
+    const handle = (published: CombatAbilityEvent) => {
       if (state.disposed) return;
       if (published.event === 'abilityEntitySpawned' || published.event === 'projectileLaunched') {
         if (
@@ -590,15 +577,10 @@ export function attachBuffLifecycleSequences<Key extends string>(
       actionOwnerId: buff.owner.ownerId,
       actionSourceId: buff.sourceId,
       // 普通生命周期使用 owner.selfTargetHandle；事件与点燃入口临时覆盖输入。
-
       actionInputTargets: singleTargetList(actionOwner),
       ...(actionOwner.kind === 'abilityEntity' ? { actionOwnerAbilityEntity: actionOwner } : {}),
       blackboard: buff.blackboard,
       canExecuteAction: () => buff.isEnabled && !buff.isFinished,
-      damageCalculationSnapshots: new DamageCalculationSnapshots(
-        damageSnapshotProgram,
-        restoredHost?.damageSnapshots,
-      ),
       targetContext: new RuntimeTargetContext(
         restoredHost?.targets ?? buff.runtimeState.inheritedTargetGroups ?? undefined,
       ),
@@ -650,28 +632,27 @@ export function attachBuffLifecycleSequences<Key extends string>(
       addCurrentBuffChild: child => buff.attachChildBuff(child),
       setCurrentBuffTimePaused: paused => buff.setTimePaused(paused),
     };
-    const operationState = restoredHost?.operations ?? createCombatOperationHostState();
-    const defaultOperations = resolveOperations(buff, undefined, undefined, operationState);
-    const callbackOperations = new WeakMap<CombatOperationContext, CombatOperationExecutor>();
+    // 回调可以沿用来源，也可以在同一上下文里换一次施法。只重绑来源，动作状态始终属于 Buff。
+    let source = buff.sourceId;
+    let cast = buff.skillCastInfo;
+    let bound = resolveOperations(buff, source, cast);
     const operationsFor = (callback?: CombatOperationContext): CombatOperationExecutor => {
-      if (callback?.actionSourceId === undefined) return defaultOperations;
-      let operations = callbackOperations.get(callback);
-      if (operations === undefined) {
-        operations = resolveOperations(
-          buff,
-          callback.actionSourceId,
-          callback.skillCastInfo ?? null,
-          operationState,
-        );
-        callbackOperations.set(callback, operations);
+      const sourceId = callback?.actionSourceId ?? buff.sourceId;
+      const info =
+        callback?.actionSourceId === undefined
+          ? buff.skillCastInfo
+          : (callback.skillCastInfo ?? null);
+      if (sourceId !== source || info !== cast) {
+        bound = resolveOperations(buff, sourceId, info);
+        source = sourceId;
+        cast = info;
       }
-      return operations;
+      return bound;
     };
-    // 回调更换操作来源，但仍使用同一个实例运行时，不能重置 once 和动作黑板作用域。
     runtime = new CombatActionSequenceRuntime(
       {
-        comboWindows: defaultOperations.comboWindows,
-        frame: defaultOperations.frame,
+        comboWindows: bound.comboWindows,
+        frame: bound.frame,
         ownerTagQuery: callback => {
           const operations = operationsFor(callback);
           if (!operations.ownerTagQuery)
@@ -690,9 +671,9 @@ export function attachBuffLifecycleSequences<Key extends string>(
             return aura.apply(parameters, target, callback);
           },
           finish: references => {
-            if (!defaultOperations.aura)
-              throw new Error('Buff Aura cleanup operations are not configured');
-            defaultOperations.aura.finish(references);
+            const aura = operationsFor().aura;
+            if (!aura) throw new Error('Buff Aura cleanup operations are not configured');
+            aura.finish(references);
           },
         },
         queryTargets: (query, callback) => {
@@ -700,13 +681,13 @@ export function attachBuffLifecycleSequences<Key extends string>(
           if (!operations.queryTargets) throw new Error('Buff target queries are not configured');
           return operations.queryTargets(query, callback);
         },
-        execute: (step, callback) => operationsFor(callback).execute(step, callback),
+        execute: (step, callback, data) => operationsFor(callback).execute(step, callback, data),
         evaluate: (condition, callback) => operationsFor(callback).evaluate(condition, callback),
-        prepare: (step, callback) => operationsFor(callback).prepare?.(step, callback),
-        end: (step, callback) => operationsFor(callback).end?.(step, callback),
+        prepare: (step, callback, data) => operationsFor(callback).prepare?.(step, callback, data),
+        end: (step, callback, data) => operationsFor(callback).end?.(step, callback, data),
       },
       context,
-      {},
+      { projectileOperations: operationsFor },
       semanticEvents,
       buff.definitionOwnerId,
       restoredHost?.sequenceHost,
@@ -714,14 +695,12 @@ export function attachBuffLifecycleSequences<Key extends string>(
     runtimes.set(buff, runtime);
     if (restoredHost !== undefined) return runtime;
     buff.runtimeState.actionHost = {
-      operations: operationState,
       affixes: [],
       nextAffixId: 1,
       eventResponses: [],
       sequenceHost: runtime.sequenceHostState,
       targets: context.targetContext!.runtimeState,
-      damageSnapshots: context.damageCalculationSnapshots!.runtimeState,
-      enable: null,
+      duringEnable: null,
       trigger: null,
       instantSequences: new Map(),
       scheduled: null,
@@ -737,7 +716,7 @@ export function attachBuffLifecycleSequences<Key extends string>(
     if (
       scheduledSequences.length !== 0 ||
       skillSlotReplacements.length !== 0 ||
-      sequences.enable !== undefined
+      sequences.duringEnable !== undefined
     )
       buff.bindRestoredDuringEnableAction();
     else if (host.scheduled !== null)
@@ -752,14 +731,19 @@ export function attachBuffLifecycleSequences<Key extends string>(
     } else if (sequences.trigger !== undefined && buff.isStarted) {
       throw new Error(`buff '${definition.id}' is missing its saved trigger sequence`);
     }
-    if (host.enable !== null) {
-      if (sequences.enable === undefined)
+    if (host.duringEnable !== null) {
+      if (sequences.duringEnable === undefined)
         throw new Error(`buff '${definition.id}' saved an unexpected enable sequence`);
       activeEnableSequences.set(
         buff,
-        new BuffActionSequences(runtime, sequences.enable, runtime.context, host.enable),
+        new BuffActionSequences(
+          runtime,
+          sequences.duringEnable,
+          runtime.context,
+          host.duringEnable,
+        ),
       );
-    } else if (sequences.enable !== undefined && buff.isEnabled) {
+    } else if (sequences.duringEnable !== undefined && buff.isEnabled) {
       throw new Error(`buff '${definition.id}' is missing its saved enable sequence`);
     }
     if (buff.isEnabled) registerEventResponses(buff, host.eventResponses);
@@ -780,6 +764,7 @@ export function attachBuffLifecycleSequences<Key extends string>(
   };
   type InstantLifecycle =
     | 'start'
+    | 'enable'
     | 'disable'
     | 'finish'
     | 'dispelled'
@@ -812,33 +797,33 @@ export function attachBuffLifecycleSequences<Key extends string>(
       states.get(key),
     );
     states.set(key, sequence.runtimeState);
-    sequence.executeInstant({});
+    sequence.executeInstant();
   };
   const startEnableSequence = (buff: CombatBuff<Key>): void => {
-    if (sequences.enable === undefined) return;
+    if (sequences.duringEnable === undefined) return;
     if (activeEnableSequences.has(buff)) {
       throw new Error(`buff '${definition.id}' enable sequence is already active`);
     }
-    const sequence = new BuffActionSequences(runtimeFor(buff), sequences.enable);
+    const sequence = new BuffActionSequences(runtimeFor(buff), sequences.duringEnable);
     activeEnableSequences.set(buff, sequence);
-    buff.runtimeState.actionHost!.enable = sequence.runtimeState;
+    buff.runtimeState.actionHost!.duringEnable = sequence.runtimeState;
     try {
-      sequence.tryExecute({});
+      sequence.tryExecute();
     } catch (error) {
-      sequence.end({});
-      sequence.reset({});
+      sequence.end();
+      sequence.reset();
       activeEnableSequences.delete(buff);
-      buff.runtimeState.actionHost!.enable = null;
+      buff.runtimeState.actionHost!.duringEnable = null;
       throw error;
     }
   };
   const endEnableSequence = (buff: CombatBuff<Key>): void => {
     const sequence = activeEnableSequences.get(buff);
     if (sequence === undefined) return;
-    sequence.end({});
-    sequence.reset({});
+    sequence.end();
+    sequence.reset();
     activeEnableSequences.delete(buff);
-    buff.runtimeState.actionHost!.enable = null;
+    buff.runtimeState.actionHost!.duringEnable = null;
   };
   const disposeEventResponses = (buff: CombatBuff<Key>): void => {
     for (const registration of eventRegistrations.get(buff) ?? []) registration.dispose();
@@ -857,7 +842,7 @@ export function attachBuffLifecycleSequences<Key extends string>(
     if (eventRegistrations.has(buff)) {
       throw new Error(`buff '${definition.id}' ability event responses are already active`);
     }
-    const registrations: BuffAbilityEventRegistration[] = [];
+    const registrations: AbilityEventRegistration[] = [];
     const responseStates: BuffEventResponseState[] = [];
     try {
       // Each native SequenceAction owns its registration; equal priority does not merge programs.
@@ -872,14 +857,14 @@ export function attachBuffLifecycleSequences<Key extends string>(
           actionSourceId: buff.sourceId,
         });
         const sequence = runtime.createSequence(response.sequence, context, restored?.sequence);
-        if (restored === undefined) sequence.reset({});
+        if (restored === undefined) sequence.reset();
         const registration = registerAbilityEventAction(
           response.event,
           response.priority,
           (published, actionContext) => {
             if (buff.isFinished) return;
             withAbilityEventResponseContext(context, published, actionContext, () =>
-              sequence.executeInstant({}),
+              sequence.executeInstant(),
             );
           },
           restored?.subscriptions,
@@ -911,28 +896,27 @@ export function attachBuffLifecycleSequences<Key extends string>(
     createRuntimeInstance: createEnableSequenceTicker,
     bindRestored() {},
     tryExecute: () => true,
-    tick: (deltaTime, buff) => activeEnableSequences.get(buff)?.tick(deltaTime, {}),
+    tick: (deltaTime, buff) => activeEnableSequences.get(buff)?.tick(deltaTime),
     end() {},
     reset() {},
   });
   const actions: BuffLifecycleActions<Key> = {
     ...(scheduledSequences.length === 0 &&
     skillSlotReplacements.length === 0 &&
-    sequences.enable === undefined
+    sequences.duringEnable === undefined
       ? {}
       : {
           duringEnable: new CompositeBuffDuringEnableAction([
-            ...(sequences.enable === undefined ? [] : [createEnableSequenceTicker()]),
+            ...(sequences.duringEnable === undefined ? [] : [createEnableSequenceTicker()]),
             ...(scheduledSequences.length === 0
               ? []
               : [new BuffScheduledSequenceAction(scheduledSequences, runtimeFor)]),
             ...(skillSlotReplacements.length === 0
               ? []
               : [
-                  new BuffSkillSlotReplacementAction(
+                  new BuffSkillSlotReplacementAction<Key>(
                     skillSlotReplacements,
-                    resolveOperations,
-                    buff => void runtimeFor(buff),
+                    buff => runtimeFor(buff).operations,
                   ),
                 ]),
           ]),
@@ -943,18 +927,23 @@ export function attachBuffLifecycleSequences<Key extends string>(
           start: buff => {
             if (sequences.trigger !== undefined) {
               const sequence = new BuffActionSequences(runtimeFor(buff), sequences.trigger);
-              sequence.reset({});
+              sequence.reset();
               triggerSequences.set(buff, sequence);
               buff.runtimeState.actionHost!.trigger = sequence.runtimeState;
             }
             execute('start', buff);
           },
         }),
-    ...(sequences.enable === undefined && abilityEventResponses.length === 0
+    ...(sequences.enable === undefined &&
+    sequences.duringEnable === undefined &&
+    abilityEventResponses.length === 0
       ? {}
       : {
           enable: buff => {
+            execute('enable', buff);
+            if (!buff.isEnabled) return;
             startEnableSequence(buff);
+            if (!buff.isEnabled) return;
             try {
               registerEventResponses(buff);
             } catch (error) {
@@ -963,7 +952,7 @@ export function attachBuffLifecycleSequences<Key extends string>(
             }
           },
         }),
-    ...(sequences.enable === undefined &&
+    ...(sequences.duringEnable === undefined &&
     sequences.disable === undefined &&
     abilityEventResponses.length === 0
       ? {}
@@ -1002,7 +991,7 @@ export function attachBuffLifecycleSequences<Key extends string>(
             const sequence = triggerSequences.get(buff);
             if (sequence === undefined)
               throw new Error(`buff '${definition.id}' trigger sequence was not prepared`);
-            sequence.executeInstant({});
+            sequence.executeInstant();
           },
         }),
     ...(igniteEventResponses.length === 0
@@ -1033,7 +1022,7 @@ export function attachBuffLifecycleSequences<Key extends string>(
               states.set(key, sequence.runtimeState);
               if (partTransferInfo !== undefined) ignitePartTransfers.set(buff, partTransferInfo);
               try {
-                sequence.executeInstant({});
+                sequence.executeInstant();
               } finally {
                 ignitePartTransfers.delete(buff);
               }
@@ -1047,6 +1036,7 @@ export function attachBuffLifecycleSequences<Key extends string>(
         }),
     ...(sequences.start === undefined &&
     sequences.enable === undefined &&
+    sequences.duringEnable === undefined &&
     sequences.finish === undefined &&
     abilityEventResponses.length === 0
       ? {}
@@ -1062,70 +1052,67 @@ export function attachBuffLifecycleSequences<Key extends string>(
           },
         }),
   };
-  const damageModifiers = definition.damageModifiers?.map((modifier, index) => {
-    const sequence = modifierConditions.damage?.[index];
-    return sequence === undefined
-      ? modifier
-      : {
-          ...modifier,
-          createCondition: (buff: CombatBuff<Key>, state?: ActionSequenceState) =>
-            createDamageModifierCondition(
-              sequence,
-              runtimeFor(buff),
-              {
-                readBuffNumber: key => buff.blackboard.getNumber(key),
-                getBuffAffixSkillCastId: () => buff.affixSkillCastId,
-                resolveInputTarget: runtimeTargetFromEntityId,
-              },
-              state,
-            ),
-        };
-  });
-  const healModifiers = definition.healModifiers?.map((modifier, index) => {
-    const sequence = modifierConditions.heal?.[index];
-    return sequence === undefined
-      ? modifier
-      : {
-          ...modifier,
-          createCondition: (buff: CombatBuff<Key>, state?: ActionSequenceState) =>
-            createModifierConditionRuntime<HealModifierConditionInput>(
-              sequence,
-              runtimeFor(buff),
-              input => ({
-                context: { kind: 'heal', input },
-                target: runtimeTargetFromEntityId(
-                  input.side === 'healer' ? input.receiverId : input.healerId,
-                ),
-              }),
-              state,
-            ),
-        };
-  });
-  const poiseModifiers = definition.poiseModifiers?.map((modifier, index) => {
-    const sequence = modifierConditions.poise?.[index];
-    return sequence === undefined
-      ? modifier
-      : {
-          ...modifier,
-          createCondition: (buff: CombatBuff<Key>, state?: ActionSequenceState) =>
-            createModifierConditionRuntime<PoiseModifierConditionInput>(
-              sequence,
-              runtimeFor(buff),
-              input => ({
-                context: { kind: 'poise', input },
-                target: runtimeTargetFromEntityId(
-                  input.side === 'attacker' ? input.defenderId : input.attackerId,
-                ),
-              }),
-              state,
-            ),
-        };
-  });
+  function bindConditions<T extends { readonly condition?: ResolvedActionSequence }, C>(
+    modifiers: readonly T[] | undefined,
+    create: (
+      sequence: ResolvedActionSequence,
+      buff: CombatBuff<Key>,
+      state?: ActionSequenceState,
+    ) => C,
+  ) {
+    return modifiers?.map(({ condition, ...fields }) =>
+      condition === undefined
+        ? fields
+        : {
+            ...fields,
+            createCondition: (buff: CombatBuff<Key>, state?: ActionSequenceState) =>
+              create(condition, buff, state),
+          },
+    );
+  }
   return {
     ...definition,
-    ...(damageModifiers === undefined ? {} : { damageModifiers }),
-    ...(healModifiers === undefined ? {} : { healModifiers }),
-    ...(poiseModifiers === undefined ? {} : { poiseModifiers }),
+    damageModifiers:
+      bindConditions(damageModifiers, (sequence, buff, state) =>
+        createDamageModifierCondition(
+          sequence,
+          runtimeFor(buff),
+          {
+            readBuffNumber: key => buff.blackboard.getNumber(key),
+            getBuffAffixSkillCastId: () => buff.affixSkillCastId,
+            resolveInputTarget: runtimeTargetFromEntityId,
+          },
+          state,
+        ),
+      ) ?? definition.damageModifiers,
+    healModifiers:
+      bindConditions(healModifiers, (sequence, buff, state) =>
+        createModifierConditionRuntime<HealModifierConditionInput>(
+          sequence,
+          runtimeFor(buff),
+          input => ({
+            context: { kind: 'heal', input },
+            target: runtimeTargetFromEntityId(
+              input.side === 'healer' ? input.receiverId : input.healerId,
+            ),
+          }),
+          state,
+        ),
+      ) ?? definition.healModifiers,
+    poiseModifiers:
+      bindConditions(poiseModifiers, (sequence, buff, state) =>
+        createModifierConditionRuntime<PoiseModifierConditionInput>(
+          sequence,
+          runtimeFor(buff),
+          input => ({
+            context: { kind: 'poise', input },
+            target: runtimeTargetFromEntityId(
+              input.side === 'attacker' ? input.defenderId : input.attackerId,
+            ),
+          }),
+          state,
+        ),
+      ) ?? definition.poiseModifiers,
     actions,
     bindRestoredActions,
     bindRestoredRelations,

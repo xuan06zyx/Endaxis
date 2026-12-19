@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import type { ResolvedCombatOperationStep } from '../../compiler/combatProgram';
+import type { OperationFor } from '../../compiler/combatProgram';
 import {
   SkillCooldownOperationExecutor,
   adjustMatchingSkillCooldowns,
@@ -30,9 +30,7 @@ it('按原生别名匹配共享账本，去重且不修改其他干员', () => {
       ledgers,
       'a',
       { kind: 'id', skillId: 'native-skill' },
-      'reduce',
-      'absoluteFrames',
-      20,
+      { operation: 'reduce', basis: 'absoluteFrames', value: 20 },
       record,
       () => 'comboSkill',
     ),
@@ -47,9 +45,7 @@ it('按原生别名匹配共享账本，去重且不修改其他干员', () => {
       ledgers,
       'a',
       { kind: 'type', skillType: 'comboSkill' },
-      'set',
-      'baseDurationRatio',
-      0.6,
+      { operation: 'set', basis: 'baseDurationRatio', value: 0.6 },
       record,
       () => 'comboSkill',
     ),
@@ -63,20 +59,13 @@ it('按原生别名匹配共享账本，去重且不修改其他干员', () => {
       ledgers,
       'a',
       { kind: 'type', skillType: 'comboSkill' },
-      'reduce',
-      'absoluteFrames',
-      20,
+      { operation: 'reduce', basis: 'absoluteFrames', value: 20 },
       record,
       () => 'comboSkill',
     ),
   ).toBe(0);
   expect(record).not.toHaveBeenCalled();
 });
-
-const delegate = {
-  execute: vi.fn(() => true),
-  evaluate: vi.fn(() => true),
-};
 
 it('按当前原生类型筛选，不把终结技分组中的收招技能当作终结技', () => {
   const cooldown = new SkillCooldown(0);
@@ -97,9 +86,7 @@ it('按当前原生类型筛选，不把终结技分组中的收招技能当作�
       ledgers,
       'a',
       { kind: 'type', skillType: 'ultimate' },
-      'set',
-      'absoluteFrames',
-      450,
+      { operation: 'set', basis: 'absoluteFrames', value: 450 },
       record,
       type,
     );
@@ -120,7 +107,7 @@ function cooldownStep(
   operation: 'reduce' | 'set',
   basis: 'baseDurationRatio' | 'absoluteSeconds',
   value: number,
-): ResolvedCombatOperationStep {
+): OperationFor<'cooldowns'> {
   return {
     kind: 'adjustSkillCooldown',
     parameters: {
@@ -130,23 +117,16 @@ function cooldownStep(
       basis,
       value: { kind: 'constant', value },
     },
-  } as ResolvedCombatOperationStep;
+  };
 }
 
 describe('SkillCooldownOperationExecutor', () => {
   it('dispatches native reduce and set bases with seconds converted to combat frames', () => {
-    const reduce = vi.fn(() => 1);
-    const reduceFrames = vi.fn(() => 1);
-    const setRatio = vi.fn(() => 1);
-    const setFrames = vi.fn(() => 1);
+    const adjust = vi.fn();
     const queryTargets = vi.fn(() => [{ kind: 'operator' as const, operatorId: 'ally' }]);
     const executor = new SkillCooldownOperationExecutor({
       queryTargets,
-      reduceByPeriodRatio: reduce,
-      reduceByAbsoluteFrames: reduceFrames,
-      setByPeriodRatio: setRatio,
-      setByAbsoluteFrames: setFrames,
-      delegate,
+      adjust,
     });
     const context = { blackboard: new Map() } as never;
 
@@ -155,14 +135,13 @@ describe('SkillCooldownOperationExecutor', () => {
     executor.execute(cooldownStep('set', 'baseDurationRatio', 1), context);
     executor.execute(cooldownStep('set', 'absoluteSeconds', 2), context);
 
-    expect(reduce).toHaveBeenCalledWith({ kind: 'id', skillId: 'skill.target' }, 0.5, undefined);
-    expect(reduceFrames).toHaveBeenCalledWith(
-      { kind: 'id', skillId: 'skill.target' },
-      60,
-      undefined,
-    );
-    expect(setRatio).toHaveBeenCalledWith({ kind: 'id', skillId: 'skill.target' }, 1, undefined);
-    expect(setFrames).toHaveBeenCalledWith({ kind: 'id', skillId: 'skill.target' }, 60, undefined);
+    const skill = { kind: 'id', skillId: 'skill.target' };
+    expect(adjust.mock.calls).toEqual([
+      [skill, { operation: 'reduce', basis: 'baseDurationRatio', value: 0.5 }, undefined],
+      [skill, { operation: 'reduce', basis: 'absoluteFrames', value: 60 }, undefined],
+      [skill, { operation: 'set', basis: 'baseDurationRatio', value: 1 }, undefined],
+      [skill, { operation: 'set', basis: 'absoluteFrames', value: 60 }, undefined],
+    ]);
     executor.execute(
       {
         kind: 'adjustSkillCooldown',
@@ -176,13 +155,13 @@ describe('SkillCooldownOperationExecutor', () => {
       },
       context,
     );
-    expect(reduceFrames).toHaveBeenLastCalledWith(
+    expect(adjust).toHaveBeenLastCalledWith(
       { kind: 'type', skillType: 'comboSkill' },
-      300,
+      { operation: 'reduce', basis: 'absoluteFrames', value: 300 },
       'ally',
     );
     queryTargets.mockReturnValue([]);
-    const previousCalls = reduceFrames.mock.calls.length;
+    const previousCalls = adjust.mock.calls.length;
     executor.execute(
       {
         kind: 'adjustSkillCooldown',
@@ -196,6 +175,6 @@ describe('SkillCooldownOperationExecutor', () => {
       },
       context,
     );
-    expect(reduceFrames).toHaveBeenCalledTimes(previousCalls);
+    expect(adjust).toHaveBeenCalledTimes(previousCalls);
   });
 });

@@ -1,20 +1,28 @@
-<script setup>
-/**
- * Next 时间轴照录旧版视觉规格的技能库卡片展示层。
- * 调用方负责名称、颜色和技能段语义，本组件只维持统一 DOM、尺寸与交互事件。
- */
-defineProps({
-  name: { type: String, required: true },
-  typeLabel: { type: String, default: '' },
-  duration: { type: Number, required: true },
-  icon: { type: String, default: '' },
-  accentColor: { type: String, default: '#8c8c8c' },
-  selected: { type: Boolean, default: false },
-  tooltip: { type: String, default: '' },
-  segments: { type: Array, default: () => [] },
-});
+<script setup lang="ts">
+import { useTimelineEditorAccess } from '@/ui/timeline/timelineEditorAccess';
 
-defineEmits(['select', 'dragstart', 'select-segment', 'dragstart-segment']);
+const { scenarioReadOnly } = useTimelineEditorAccess();
+defineProps<{
+  name: string;
+  typeLabel: string;
+  duration: number;
+  icon: string;
+  accentColor: string;
+  selected: boolean;
+  segments: readonly { id: string; label: string; selected: boolean }[];
+}>();
+
+defineEmits<{
+  select: [skillKey?: string];
+  dragstart: [event: DragEvent, skillKey?: string];
+  'touch-skill': [event: TouchEvent, skillKey?: string];
+}>();
+
+// 在浏览器处理按下事件前选择拖动方式，支持触摸和鼠标交替使用。
+function prepareDrag(event: PointerEvent) {
+  if (event.currentTarget instanceof HTMLElement)
+    event.currentTarget.draggable = !scenarioReadOnly.value && event.pointerType !== 'touch';
+}
 </script>
 
 <template>
@@ -22,11 +30,13 @@ defineEmits(['select', 'dragstart', 'select-segment', 'dragstart-segment']);
     <div
       class="skill-card"
       :class="{ 'is-selected': selected }"
-      :title="tooltip || name"
+      :title="typeLabel || name"
       role="button"
       tabindex="0"
       :aria-pressed="selected"
-      draggable="true"
+      draggable="false"
+      @pointerdown="prepareDrag"
+      @touchstart.passive="!scenarioReadOnly && $emit('touch-skill', $event)"
       @dragstart="$emit('dragstart', $event)"
       @click="$emit('select')"
       @keydown.enter.prevent="$emit('select')"
@@ -53,15 +63,16 @@ defineEmits(['select', 'dragstart', 'select-segment', 'dragstart-segment']);
         :key="segment.id"
         class="attack-segment-chip"
         :class="{ 'is-selected': segment.selected, 'is-last': index === segments.length - 1 }"
-        :draggable="!segment.disabled"
+        draggable="false"
+        @pointerdown="prepareDrag"
         role="button"
-        :tabindex="segment.disabled ? -1 : 0"
-        :aria-pressed="Boolean(segment.selected)"
-        :aria-disabled="Boolean(segment.disabled)"
-        @dragstart="$emit('dragstart-segment', { event: $event, skillKey: segment.id })"
-        @click.stop="!segment.disabled && $emit('select-segment', segment.id)"
-        @keydown.enter.stop.prevent="!segment.disabled && $emit('select-segment', segment.id)"
-        @keydown.space.stop.prevent="!segment.disabled && $emit('select-segment', segment.id)"
+        tabindex="0"
+        :aria-pressed="segment.selected"
+        @dragstart="$emit('dragstart', $event, segment.id)"
+        @touchstart.passive="!scenarioReadOnly && $emit('touch-skill', $event, segment.id)"
+        @click.stop="$emit('select', segment.id)"
+        @keydown.enter.stop.prevent="$emit('select', segment.id)"
+        @keydown.space.stop.prevent="$emit('select', segment.id)"
       >
         {{ segment.label }}
       </div>
@@ -81,10 +92,17 @@ defineEmits(['select', 'dragstart', 'select-segment', 'dragstart-segment']);
 .skill-item,
 .skill-item * {
   -webkit-user-select: none;
+  -webkit-touch-callout: none;
   user-select: none;
 }
 .skill-card,
+.attack-segment-chip {
+  touch-action: pan-y pinch-zoom;
+  -webkit-user-drag: none;
+}
+.skill-card[draggable='true'],
 .attack-segment-chip[draggable='true'] {
+  cursor: grab;
   -webkit-user-drag: element;
 }
 .skill-card * {
@@ -98,7 +116,7 @@ defineEmits(['select', 'dragstart', 'select-segment', 'dragstart-segment']);
   background: rgba(255, 255, 255, 0.05);
   border: 1px solid rgba(255, 255, 255, 0.1);
   border-radius: 0;
-  cursor: grab;
+  cursor: pointer;
   overflow: hidden;
   box-sizing: border-box;
   transition:
@@ -134,7 +152,7 @@ defineEmits(['select', 'dragstart', 'select-segment', 'dragstart-segment']);
   font-family: 'Roboto Mono', 'Consolas', monospace;
   font-size: 11px;
   line-height: 1;
-  cursor: grab;
+  cursor: pointer;
   box-sizing: border-box;
   min-width: 0;
   transition:
@@ -268,29 +286,53 @@ defineEmits(['select', 'dragstart', 'select-segment', 'dragstart-segment']);
   clip-path: polygon(100% 0, 0 100%, 100% 100%);
 }
 
-:global(html[data-theme='light'] .skill-card) {
-  background: #fff;
-  border-color: var(--ea-border-strong);
-  box-shadow: 0 1px 2px var(--ea-shadow);
+html[data-theme='light'] .skill-card {
+  background: var(--ea-workbench-main);
+  border-color: var(--ea-border);
 }
-:global(html[data-theme='light'] .skill-primary) {
-  color: var(--ea-fg);
+html[data-theme='light'] .card-body,
+html[data-theme='light'] .card-edge,
+html[data-theme='light'] .attack-segment-chip::before {
+  box-shadow: none;
 }
-:global(html[data-theme='light'] .skill-secondary) {
+html[data-theme='light'] .card-edge,
+html[data-theme='light'] .attack-segment-chip::before {
+  background-color: color-mix(in srgb, var(--accent-color) 75%, var(--ea-accent));
+}
+html[data-theme='light'] .skill-secondary,
+html[data-theme='light'] .skill-time {
   color: var(--ea-fg-secondary);
 }
-:global(html[data-theme='light'] .weapon-icon-inner) {
+html[data-theme='light'] .card-bg-deco {
+  background: linear-gradient(
+    135deg,
+    transparent 20%,
+    color-mix(in srgb, var(--accent-color) 50%, var(--ea-bg))
+  );
+}
+html[data-theme='light'] .weapon-icon-inner {
   filter: brightness(0) opacity(0.72);
   opacity: 1;
 }
+html[data-theme='light'] .attack-segment-chip:not(.is-last)::after {
+  color: var(--ea-fg-muted);
+}
+html[data-theme='light'] .skill-card.is-selected,
+html[data-theme='light'] .attack-segment-chip.is-selected {
+  border-color: var(--ea-selection);
+  background: var(--ea-track-row-active);
+  color: var(--ea-primary-fg);
+  box-shadow: none;
+}
+html[data-theme='light'] .skill-card.is-selected .skill-primary {
+  color: var(--ea-primary-fg);
+}
+html[data-theme='light'] .skill-card:focus-visible,
+html[data-theme='light'] .attack-segment-chip:focus-visible,
 .skill-card:focus-visible,
 .attack-segment-chip:focus-visible {
   outline: none;
   box-shadow: var(--ea-focus-ring);
-}
-.attack-segment-chip[aria-disabled='true'] {
-  cursor: not-allowed;
-  opacity: var(--ea-control-disabled-opacity);
 }
 @media (hover: hover) and (pointer: fine) {
   .skill-card:hover {
@@ -298,7 +340,7 @@ defineEmits(['select', 'dragstart', 'select-segment', 'dragstart-segment']);
     border-color: var(--accent-color);
     transform: translateY(-2px);
   }
-  .attack-segment-chip:not([aria-disabled='true']):hover {
+  .attack-segment-chip:hover {
     border-color: var(--accent-color);
     color: #fff;
     background: rgba(255, 255, 255, 0.06);
@@ -312,10 +354,13 @@ defineEmits(['select', 'dragstart', 'select-segment', 'dragstart-segment']);
     transform: scale(1.1);
     opacity: 1;
   }
-  :global(html[data-theme='light'] .skill-card:hover) {
-    background: var(--ea-surface-soft);
+  html[data-theme='light'] .skill-card:hover:not(.is-selected),
+  html[data-theme='light'] .attack-segment-chip:hover:not(.is-selected) {
+    background: var(--ea-select-hover-bg);
+    border-color: var(--ea-accent);
+    color: var(--ea-primary-fg);
   }
-  :global(html[data-theme='light'] .skill-card:hover .weapon-icon-inner) {
+  html[data-theme='light'] .skill-card:hover .weapon-icon-inner {
     filter: brightness(0) opacity(0.92);
   }
 }
