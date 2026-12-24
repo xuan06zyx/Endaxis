@@ -114,6 +114,7 @@ const emit = defineEmits<{
   setDurationFrames: [frames: number];
   togglePrep: [];
   effectDetail: [sequence: number];
+  analysisVisible: [visible: boolean];
   hitDetail: [castId: string, hitId: string, executionFrame?: number];
   guideFrame: [frame: number | null];
   replayFrom: [frame: number];
@@ -251,6 +252,7 @@ watch(libraryOpen, open => {
   if (!open && !libraryDrag.value) libraryTouch.cancel();
 });
 watch(view, next => {
+  emit('analysisVisible', next === 'analysis');
   if (next === 'analysis') {
     timelineDrag.cancel();
     libraryTouch.cancel();
@@ -2113,6 +2115,15 @@ function setScenario(value: EaSelectValue | EaSelectValue[]): void {
 }
 .mobile-track-col.is-placement-muted {
   opacity: 0.48;
+}
+/* 项目操作成功提示避开顶部工具栏和底部导航，不拦截时间轴触摸。 */
+:global(.el-message.mobile-project-message.is-bottom) {
+  margin-bottom: calc(58px + env(safe-area-inset-bottom));
+  transform: none;
+  pointer-events: none;
+}
+:global(.mobile-project-message .el-message__content) {
+  line-height: 1.45;
 }
 .mobile-bottom-nav {
   min-height: 58px;

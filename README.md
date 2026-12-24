@@ -77,6 +77,7 @@ Windows SmartScreen 会提示"未知发布者"，需点"仍要运行"。
 - **国际化**: [vue-i18n](https://vue-i18n.intlify.dev/)
 - **拖拽库**: [Vue.Draggable](https://github.com/SortableJS/vue.draggable.next)
 - **样式**: CSS Grid + CSS Variables
+- [战斗内核](packages/battle-kernel/README.md)使用 Rust 编写，编译为 WebAssembly（Wasm）在浏览器中运行。
 
 ## 语言与主题
 
@@ -84,24 +85,14 @@ Windows SmartScreen 会提示"未知发布者"，需点"仍要运行"。
 
 ## 本地开发
 
-如果你想在本地运行或参与开发：
+安装 [Node.js](https://nodejs.org/) 22.12 或更高版本和 npm。在仓库根目录执行以下命令。
 
-### 环境要求
-
-- Node.js（22.12 或更高版本）
-- npm（依赖版本以仓库锁文件为准）
-
-### 安装依赖
-
-```bash
-npm install
-```
-
-### 启动开发服务器
-
-```bash
+```sh
+npm ci
+npm run setup:rust
 npm run dev
 ```
 
-启动后使用终端实际显示的地址，端口可能因本机占用而变化。
-验证命令和数据生成说明见 [开发指南](docs/development/README.md)。
+`npm run setup:rust` 将 Rust 和 Wasm 编译目标安装到项目的 `tmp/rust/`，只需执行一次。已有 Rust、Cargo 和 `wasm32-unknown-unknown` 编译目标时可跳过这一步。
+
+以后直接运行 `npm run dev`，打开终端显示的地址即可。手动安装、常见报错和验证命令见[开发指南](docs/development/README.md#环境与启动)。
