@@ -85,21 +85,48 @@ jobs:
 
       - name: Push merged branch
         if: steps.sync.outputs.synced == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GH_TOKEN }}
         shell: pwsh
         run: |
+          # 必须用带 workflows 权限的 PAT 推送：
+          # 上游可能改 .github/workflows/*.yml，而 checkout 注入的 GITHUB_TOKEN
+          # 是 GitHub App 身份，没有 workflows 权限 —— 推送会被直接拒绝：
+          #   ! [remote rejected] HEAD -> main (refusing to allow a GitHub App to create or update workflow `.github/workflows/browser.yml` without `workflows` permission)
+          # 2026-12-23 运行 51467883393 就是这样失败的。
+          if (-not $env:GH_TOKEN) {
+            Write-Host '::error::未配置 GH_TOKEN，无法推送（上游可能改工作流文件，需要 workflows 权限）。'
+            exit 1
+          }
+
+          $headers = @{
+            Authorization = "Bearer $env:GH_TOKEN"
+            Accept        = 'application/vnd.github+json'
+            'User-Agent'  = 'endaxis-sync'
+          }
+          try {
+            Invoke-RestMethod -Uri "https://api.github.com/repos/${{ github.repository }}" -Headers $headers -Method Get | Out-Null
+          } catch {
+            Write-Host "::error::GH_TOKEN 不可用：$($_.Exception.Message)"
+            exit 1
+          }
+
           # 两个分支必须在**同一次推送**里推完。
           #
           # 默认分支 main 也要跟上：GitHub 的定时任务只从默认分支加载工作流，
           # 工作流只存在于 refactor/v3 时不会被调度（第一次上线后"从来没跑过"就是这个原因）。
           #
-          # 但早先这里是两条独立的 git push，实测会撞上 GitHub 的服务端复制延迟：
+          # 早先这里是两条独立的 git push，实测会撞上 GitHub 的服务端复制延迟：
           #     HEAD -> refactor/v3  成功
           #     HEAD -> main         ! [remote rejected] (missing necessary objects)
-          # 因为推送新对象后、对象复制到 main 所在节点前，第二次推送就到了。
           # 合并成一次推送后不存在这个中间窗口。
+          #
+          # credential.helper= / extraheader= 刻意清空：否则 PAT 失效时 git 会退回
+          # checkout 注入的 bot 凭据，把「没推上去」伪装成成功。
+          $remote = "https://x-access-token:$env:GH_TOKEN@github.com/${{ github.repository }}.git"
           $pushed = $false
           for ($attempt = 1; $attempt -le 3; $attempt++) {
-            git push origin HEAD:refactor/v3 HEAD:main
+            git -c credential.helper= -c "http.https://github.com/.extraheader=" push $remote HEAD:refactor/v3 HEAD:main
             if ($LASTEXITCODE -eq 0) { $pushed = $true; break }
             Write-Host "::warning::推送第 $attempt 次失败，10 秒后重试"
             Start-Sleep -Seconds 10
