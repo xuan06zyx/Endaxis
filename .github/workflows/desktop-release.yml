@@ -109,6 +109,12 @@ jobs:
 
           "next=$next" >> $env:GITHUB_OUTPUT
 
+      - name: Setup Rust wasm toolchain
+        # 上游用 Rust 重写战斗模拟核心（packages/battle-kernel），构建前端前需要
+        # wasm32-unknown-unknown 目标；runner 上没有，用上游自带的 setup 脚本装
+        # （固定 rustup 版本 + sha256 校验）。
+        run: npm run setup:rust
+
       - name: Build frontend (Vite)
         run: npm run build
 
