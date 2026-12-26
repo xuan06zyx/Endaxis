@@ -351,9 +351,12 @@ import {
 } from './interaction/timelineItems';
 import {
   handleTimelineEditorShortcut,
+  nextShortcutSkillKey,
   type TimelineKeyboardCommands,
   type SelectionCommand,
 } from './interaction/timelineKeyboardShortcuts';
+import { shortcutLabel, type SkillShortcutId } from './interaction/timelineShortcutBindings';
+import { provideTimelineShortcuts } from './interaction/timelineShortcutContext';
 import { resolveTimelineLibraryDropFrame } from './interaction/timelineLibraryDropGeometry';
 import {
   COARSE_TIMELINE_SNAP_FRAMES,
@@ -572,8 +575,8 @@ const TimelineSmallImageExportDialog = defineLazyDialog(
   () => import('./components/TimelineSmallImageExportDialog.vue'),
 );
 const DamageAnalysisDialog = defineLazyDialog(() => import('./results/DamageAnalysisDialog.vue'));
-const TimelineShortcutHelpDialog = defineLazyDialog(
-  () => import('./interaction/TimelineShortcutHelpDialog.vue'),
+const TimelineShortcutDialog = defineLazyDialog(
+  () => import('./interaction/TimelineShortcutDialog.vue'),
 );
 const MobileTimelineWorkbench = defineAsyncComponent(
   () => import('./mobile/MobileTimelineWorkbench.vue'),
@@ -603,6 +606,7 @@ const {
   isOperatorEffectsVisible,
   toggleOperatorEffectsVisibility,
 } = useTimelinePreferences();
+const shortcuts = provideTimelineShortcuts();
 const {
   timelineZoomPercent,
   pxPerFrame,
@@ -617,7 +621,6 @@ const {
   verticalPanEnabled: () => buffLayoutMode.value !== 'compact',
 });
 const boxSelectEnabled = ref(false);
-const leftPanelCollapsed = ref(false);
 watch(buffLayoutMode, mode => {
   if (mode !== 'compact') return;
   void nextTick(() => {
@@ -669,7 +672,7 @@ const renderAllTimelineEffects = ref(false);
 const maxExportDuration = computed(() =>
   Math.max(10, Math.round(scenario.value.battle.durationFrames / PROJECT_FPS)),
 );
-const showShortcutHelp = ref(false);
+const showShortcutSettings = ref(false);
 const buffDetailTarget = ref<BuffDetailTarget | null>(null);
 const passiveUiDetailSegment = ref<PositionedOperatorPassiveUiTimelineSegment | null>(null);
 const passiveUiDetailTitle = ref('');
@@ -726,10 +729,9 @@ const dragPayload = ref<TimelineDragPayload | null>(null);
 const trackOrderDropTarget = ref<TrackIndex | null>(null);
 interface TimelineLibraryPlacement {
   readonly entryKey: string;
-  readonly skillGroupKey: string;
   readonly operationType: OperationType;
-  readonly variantKey?: string;
-  readonly skillKey?: string;
+  readonly skillKey: string | undefined;
+  readonly source: 'shortcut' | 'pointer';
 }
 const libraryPlacement = ref<TimelineLibraryPlacement | null>(null);
 const consumableDialogTarget = ref<{ trackIndex: TrackIndex; frame: number } | null>(null);
@@ -980,9 +982,10 @@ onScopeDispose(() => {
 function commitScenario(
   commandName: string,
   command: (current: ScenarioDocument) => ScenarioDocument,
+  historyGroup?: symbol,
 ): boolean {
   try {
-    return scenarioSession.commit(commandName, command);
+    return scenarioSession.commit(commandName, command, historyGroup);
   } catch (error) {
     if (!(error instanceof ScenarioEditConstraintError)) throw error;
     ElMessage.warning(t('timelineGrid.action.locked'));
@@ -1660,18 +1663,16 @@ onScopeDispose(() => {
 watch(selectedTrack, () => {
   const placement = libraryPlacement.value;
   if (placement === null) return;
-  const replacement = selectedTrackModel.value.skillLibrary.find(
-    entry => entry.operationType === placement.operationType && entry.variantKey === undefined,
-  );
+  const replacement = findPlacementEntry(placement.operationType);
   if (replacement === undefined) {
     cancelLibraryPlacement();
     return;
   }
   libraryPlacement.value = {
     entryKey: replacement.entryKey,
-    skillGroupKey: replacement.skillGroupKey,
     operationType: replacement.operationType,
-    ...(replacement.variantKey === undefined ? {} : { variantKey: replacement.variantKey }),
+    skillKey: placement.source === 'shortcut' ? nextShortcutSkillKey(replacement) : undefined,
+    source: placement.source,
   };
 });
 const simulationService = new WorkerScenarioSimulationService(
@@ -4101,7 +4102,19 @@ function hideCursorGuide(): void {
   cursorGuide.value = null;
 }
 
-function beginLibraryPlacement(entry: TimelineSkillLibraryEntryViewModel, skillKey?: string): void {
+function findPlacementEntry(type: OperationType) {
+  const library = selectedTrackModel.value.skillLibrary;
+  return (
+    library.find(entry => entry.operationType === type && entry.variantKey === undefined) ??
+    library.find(entry => entry.operationType === type)
+  );
+}
+
+function beginLibraryPlacement(
+  entry: TimelineSkillLibraryEntryViewModel,
+  skillKey?: string,
+  source: TimelineLibraryPlacement['source'] = 'pointer',
+): void {
   if (scenarioReadOnly.value) return;
   if (libraryPlacementLease === null) {
     libraryPlacementLease = interactionSession.tryStart(
@@ -4112,13 +4125,11 @@ function beginLibraryPlacement(entry: TimelineSkillLibraryEntryViewModel, skillK
     if (libraryPlacementLease === null) return;
   }
   skillPlacementTransaction.cancel();
-  const placedSkillKey = skillKey;
   libraryPlacement.value = {
     entryKey: entry.entryKey,
-    skillGroupKey: entry.skillGroupKey,
     operationType: entry.operationType,
-    ...(entry.variantKey === undefined ? {} : { variantKey: entry.variantKey }),
-    ...(placedSkillKey === undefined ? {} : { skillKey: placedSkillKey }),
+    skillKey,
+    source,
   };
   clearTimelineSelection();
 }
@@ -4157,8 +4168,9 @@ function dropLibrarySkillAt(
   target: EventTarget | null,
 ): boolean {
   const placement = libraryPlacement.value;
+  const entry = placementLibraryEntry.value;
   const lane = resolveLibraryDropRegion(point, target);
-  if (placement === null || lane === null) return false;
+  if (placement === null || entry === null || lane === null) return false;
   const frame = resolveTimelineLibraryDropFrame({
     clientX: point.clientX,
     laneLeftPx: lane.getBoundingClientRect().left,
@@ -4172,11 +4184,11 @@ function dropLibrarySkillAt(
   cursorFrame.value = frame;
   cancelLibraryPlacement();
   void placeGroup(
-    placement.skillGroupKey,
+    entry.skillGroupKey,
     placement.skillKey,
     frame,
     selectedTrack.value,
-    placement.variantKey,
+    entry.variantKey,
     { x: point.clientX, y: point.clientY },
   );
   return true;
@@ -4263,7 +4275,6 @@ async function placeGroup(
 }
 
 function selectTrackByShortcut(trackIndex: TrackIndex): boolean {
-  if (leftPanelCollapsed.value) return false;
   selectTrack(trackIndex);
   if (trackModels.value[trackIndex]?.operatorSlug === null) {
     openLoadoutDialog({ kind: 'operator', trackIndex });
@@ -4271,25 +4282,33 @@ function selectTrackByShortcut(trackIndex: TrackIndex): boolean {
   return true;
 }
 
-function placeSkillByShortcut(skillType: OperationType): boolean {
+function placeSkillByShortcut(skillType: SkillShortcutId): boolean {
   if (scenarioReadOnly.value) return false;
-  if (leftPanelCollapsed.value) return false;
   if (selectedTrackModel.value.operatorSlug === null) {
     ElMessage.warning(t('timeline.shortcut.placeNeedsOperator'));
     openLoadoutDialog({ kind: 'operator', trackIndex: selectedTrack.value });
     return true;
   }
-  const entry =
-    selectedTrackModel.value.skillLibrary.find(
-      candidate => candidate.operationType === skillType && candidate.variantKey === undefined,
-    ) ??
-    selectedTrackModel.value.skillLibrary.find(candidate => candidate.operationType === skillType);
+  const entry = findPlacementEntry(skillType);
   if (entry === undefined) {
     ElMessage.warning(t('timeline.shortcut.placeSkillMissing'));
     return true;
   }
-  beginLibraryPlacement(entry);
-  ElMessage.info({ message: t('timeline.shortcut.placeReady'), duration: 1000 });
+  const current =
+    libraryPlacement.value?.source === 'shortcut' ? libraryPlacement.value : undefined;
+  const skillKey = nextShortcutSkillKey(entry, current);
+  if (current?.entryKey === entry.entryKey && current.skillKey === skillKey) return true;
+  beginLibraryPlacement(entry, skillKey, 'shortcut');
+  if (current === undefined && libraryPlacement.value !== null) {
+    ElMessage.info({
+      message:
+        entry.skills.length > 1
+          ? t('timeline.shortcut.cycleReady', { key: shortcutLabel(shortcuts.value, skillType) })
+          : t('timeline.shortcut.placeReady'),
+      duration: 1200,
+      grouping: true,
+    });
+  }
   return true;
 }
 
@@ -4890,7 +4909,16 @@ function editContextSelection(command: SelectionCommand) {
   timelineMenu.value = null;
 }
 
-function nudgeSelectedActions(direction: -1 | 1): boolean {
+const NUDGE_GROUP_INTERVAL_MS = 500;
+let nudgeGroup: { id: symbol; lastAt: number } | undefined;
+function endNudgeGroup(): void {
+  nudgeGroup = undefined;
+}
+watch([timelineFocus, snapFrames, selectedTrack, activeProjectScenarioId], endNudgeGroup, {
+  flush: 'sync',
+});
+
+function nudgeSelectedActions(direction: -1 | 1, repeat: boolean): boolean {
   if (scenarioReadOnly.value) return false;
   if (!selectedItems.value.length) return false;
   const plan = planTimelineItemMove(timelineItems.value, itemSelection.value.selectedIds);
@@ -4898,8 +4926,17 @@ function nudgeSelectedActions(direction: -1 | 1): boolean {
     ElMessage.warning(t('timelineGrid.action.locked'));
     return true;
   }
-  commitScenario('moveTimelineItems', current =>
-    moveEditableTimelineItems(current, plan, direction * snapFrames.value),
+  // 长按的首次自动重复可能晚于点按间隔。切换方向仍是对本次位置的修正。
+  const now = performance.now();
+  if (!nudgeGroup || (!repeat && now - nudgeGroup.lastAt > NUDGE_GROUP_INTERVAL_MS)) {
+    nudgeGroup = { id: Symbol('timeline-nudge'), lastAt: now };
+  } else {
+    nudgeGroup.lastAt = now;
+  }
+  commitScenario(
+    'moveTimelineItems',
+    current => moveEditableTimelineItems(current, plan, direction * snapFrames.value),
+    nudgeGroup.id,
   );
   return true;
 }
@@ -4956,8 +4993,8 @@ const editorShortcuts: TimelineKeyboardCommands = {
   },
   selectAll: () => selectItemRange('all'),
   selectTrackItems: () => selectItemRange('track'),
-  nudgeLeft: () => nudgeSelectedActions(-1),
-  nudgeRight: () => nudgeSelectedActions(1),
+  nudgeLeft: repeat => nudgeSelectedActions(-1, repeat),
+  nudgeRight: repeat => nudgeSelectedActions(1, repeat),
   toggleSnapPrecision() {
     toggleSnapPrecision();
     const mode = t(
@@ -5026,15 +5063,23 @@ useKeyboardShortcutScope({
   region: workbenchInputRegion,
   priority: 10,
   active: () => timelineMenu.value === null,
+  observeKeyboardState: event => {
+    if (!event || isKeyboardShortcutIsolationTarget(event.target)) endNudgeGroup();
+  },
   handleClipboard: event => {
     if (isKeyboardShortcutIsolationTarget(event.target)) return false;
     return event.type === 'copy' || event.type === 'cut' || event.type === 'paste'
       ? editorShortcuts[event.type]()
       : false;
   },
-  handle: event =>
-    !isKeyboardShortcutIsolationTarget(event.target) &&
-    handleTimelineEditorShortcut(event, editorShortcuts),
+  handle: event => {
+    if (isKeyboardShortcutIsolationTarget(event.target)) return false;
+    // WebKit 会把未消费的退格当作后退，包括解绑和按住删除时产生的重复事件。
+    return (
+      handleTimelineEditorShortcut(event, editorShortcuts, shortcuts.value) ||
+      event.key === 'Backspace'
+    );
+  },
 });
 
 function moveTrack(trackIndex: TrackIndex, direction: -1 | 1): void {
@@ -5283,7 +5328,6 @@ function setMobileGuideFrame(frame: number | null): void {
     v-else
     ref="workbench"
     :collapsed-monitor-section-count="collapsedMonitorSectionCount"
-    @left-collapsed-change="leftPanelCollapsed = $event"
   >
     <template #left>
       <section class="skill-sidebar">
@@ -5366,7 +5410,7 @@ function setMobileGuideFrame(frame: number | null): void {
         :multi-enemy-required="multiEnemyRequired"
         :combo-skill-priority-operators="comboSkillPriorityOperators"
         @analysis="showDamageAnalysis = true"
-        @shortcuts="showShortcutHelp = true"
+        @shortcuts="showShortcutSettings = true"
         @asset-workspace="workspace?.open()"
         @toggle-view-layer="toggleTimelineViewLayer"
         @toggle-operator-effects="toggleOperatorEffectsVisibility"
@@ -6331,10 +6375,10 @@ function setMobileGuideFrame(frame: number | null): void {
     @close="showDamageAnalysis = false"
   />
   <TimelineSimulationErrorNotice :error="simulationError" />
-  <TimelineShortcutHelpDialog
-    v-if="showShortcutHelp"
-    :visible="showShortcutHelp"
-    @update:visible="showShortcutHelp = $event"
+  <TimelineShortcutDialog
+    v-if="showShortcutSettings"
+    v-model="shortcuts"
+    @close="showShortcutSettings = false"
   />
 </template>
 
