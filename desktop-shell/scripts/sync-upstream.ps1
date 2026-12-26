@@ -119,6 +119,32 @@ if ($LASTEXITCODE -ne 0) {
   Fail "上游改动与桌面壳补丁冲突，需要人工解决。冲突文件：$($conflicts -join ', ')"
 }
 
+Write-Host '=== 3b. 保持 .github/workflows 为 fork 版本 ==='
+# GITHUB_TOKEN（Actions 内置）没有 workflows 权限：推送的差异里若包含
+# .github/workflows/* 的修改，GitHub 会直接拒绝：
+#   refusing to allow a GitHub App to create or update workflow ...
+# 所以这里把 workflow 文件恢复到合并前的版本（fork 版本）。上游对它们的改动
+# 只提示、不进入本次提交。fork 自己的工作流（desktop-release.yml / sync-upstream.yml）
+# 不受影响。
+$workflowChanges = @(git diff --name-only 'HEAD^1..HEAD' -- .github/workflows/)
+if ($workflowChanges.Count -gt 0) {
+  Write-Host "  上游改动了 $($workflowChanges.Count) 个 workflow 文件，保留 fork 版本（GITHUB_TOKEN 无权推送 workflow 改动）："
+  $workflowChanges | ForEach-Object { Write-Host "      $_" }
+  git checkout HEAD^1 -- .github/workflows 2>$null | Out-Null
+  $forkWorkflowFiles = @(git ls-tree --name-only HEAD^1 .github/workflows/)
+  foreach ($file in @(git ls-files .github/workflows/)) {
+    if ($forkWorkflowFiles -notcontains $file) {
+      git rm --cached --ignore-unmatch $file 2>$null | Out-Null
+      Remove-Item -Path $file -ErrorAction SilentlyContinue
+    }
+  }
+  git add .github/workflows
+  git -c user.name='endaxis-sync' -c user.email='endaxis-sync@users.noreply.github.com' commit --amend --no-edit --no-verify | Out-Null
+  Write-Host '  ✓ 已恢复：本次合并提交不含 workflow 改动'
+} else {
+  Write-Host '  上游未改动 workflow 文件（无需处理）'
+}
+
 Write-Host '=== 4. 断言桌面壳补丁仍然存在 ==='
 # Git 说"合并成功"不等于语义正确：上游可能删掉/挪动了补丁依赖的代码，
 # 而合并结果里补丁调用仍在，却指向了不存在的东西。这里逐条验证关键符号。

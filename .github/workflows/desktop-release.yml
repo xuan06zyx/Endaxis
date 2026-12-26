@@ -9,8 +9,8 @@ name: Desktop Release
 #   1. 手动触发（推荐）：Actions → Desktop Release → Run workflow，填版本号；
 #   2. 推送 tag（形如 desktop-v1.0.1）也会自动跑。
 #
-# 需要的 Secret：GH_TOKEN —— 一个带 repo 权限的 Personal Access Token。
-#   electron-builder 用它上传 Release（内置的 GITHUB_TOKEN 权限通常不够）。
+# 不需要额外配置 Secret：发布步骤使用 Actions 内置的 GITHUB_TOKEN（permissions: contents: write）。
+# 早先用的是 fine-grained PAT（GH_TOKEN），但它 30 天到期，2026-12-25 同步因此 401 失败。
 
 on:
   workflow_dispatch:
@@ -135,15 +135,11 @@ jobs:
         working-directory: desktop-shell
         shell: pwsh
         env:
-          GH_TOKEN: ${{ secrets.GH_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          if ("${{ secrets.GH_TOKEN }}" -eq '') {
-            throw "缺少 GH_TOKEN secret：请在仓库 Settings → Secrets and variables → Actions 里添加一个带 Contents 写权限的 PAT（fine-grained，仅授权本仓库）。"
-          }
-          # 用脚本发布，而不是 electron-builder --publish always：
-          # 后者并发上传偶发地创建出**两个同 tag 的 Draft Release**
-          # （实测：一个拿到 exe/latest.yml，另一个拿到 .blockmap），
-          # 且 Draft 客户端看不见，需要人工合并。脚本逐个串行上传并校验。
+          # 用内置的 GITHUB_TOKEN（permissions: contents: write）发布，不再依赖 30 天到期的 PAT。
+          # 脚本逐个串行上传三个资产并校验（electron-builder --publish always 并发上传
+          # 偶发创建出两个同 tag 的 Draft Release，客户端看不见）。
           pwsh -NoProfile -File scripts/publish-release.ps1 -Version ${{ steps.version.outputs.next }} -Owner ${{ github.repository_owner }} -Repo ${{ github.event.repository.name }}
 
       - name: Verify release is usable by clients
