@@ -2,6 +2,7 @@ import { computed, shallowRef, watch, type Ref } from 'vue';
 import type { CombatReceiptEntry } from '../../../core/combat/receipt/combatReceipt';
 import { levelEnemies } from '../../../core/project/level';
 import { TimelinePreview } from '../../../application/simulation/timelinePreview';
+import { movedSkillAnchors } from '../../../application/simulation/scenarioSimulationInputs';
 import { timelineEntries, timelineReceiptGroups } from './timelineReceiptGroups';
 import { projectPublishedEnemies } from './publishedEnemyCurves';
 import { CombatObjectOrigins } from '../../../core/projection/combatObjectOrigins';
@@ -68,9 +69,10 @@ export function usePublishedSimulationDisplay(
       index,
       value.run.operatorPanels,
     );
-    // 拖动中可能发布较早的结果，只有同一份方案才能复用工作台的只读轨道。
+    // 施放时刻不影响技能标签、强化状态和日志归属。仅移动技能时可复用工作台轨道。
+    const committed = editor.scenario.value;
     const tracks =
-      value.scenario === editor.scenario.value
+      value.scenario === committed || movedSkillAnchors(committed, value.scenario) !== undefined
         ? editor.tracks.value
         : projectTimelineEditor(value.scenario, index).tracks;
     for (const { operatorInstanceId, skillCasts } of tracks) {
@@ -103,7 +105,7 @@ export function usePublishedSimulationDisplay(
   const receiptGroups = computed(() => timelineReceiptGroups(display.value.log?.history));
   const preview = computed(() => {
     const history = display.value.log?.history;
-    return history instanceof TimelinePreview ? history : undefined;
+    return history instanceof TimelinePreview ? history.prepareDisplay() : undefined;
   });
   const publishedOrigins = computed(
     () => preview.value?.origins ?? new CombatObjectOrigins(publishedReceiptEntries.value),

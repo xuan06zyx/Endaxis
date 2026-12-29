@@ -1,6 +1,12 @@
 import type { OperationType } from '../../../core/game-data/operatorDefinition';
 import type { Appearance } from '../../appearance/appearance';
 import { lightTrackColors } from '../../gameColors';
+import type { TimelineSkillBlockLayout } from '../timelineEditorViewModel';
+import type { TimelineViewport } from '../useTimelineViewport';
+import {
+  projectTimelineHitMarkerLeftPx,
+  type TimelineHitMarkerView,
+} from './timelineHitProjection';
 
 export interface TimelineBlockDisplay {
   label: string;
@@ -22,6 +28,36 @@ export interface SkillDurationSegment {
   readonly startFrame: number;
   readonly endFrame: number;
   readonly completed: boolean;
+}
+
+export function durationBarLayout(bar: TimelineDurationBar, pxPerFrame: number) {
+  return {
+    left: bar.offsetFrames * pxPerFrame,
+    width: Math.max(1, bar.durationFrames * pxPerFrame),
+  };
+}
+
+/** 块、命中、持续条都在视口外时省略整块。选中和拖动中的块仍需挂载。 */
+export function visibleSkillBlockHits<T extends TimelineHitMarkerView>(
+  range: TimelineViewport['tracks'],
+  layout: Pick<TimelineSkillBlockLayout, 'left' | 'width'>,
+  hits: readonly T[],
+  bars: readonly TimelineDurationBar[] | undefined,
+  pxPerFrame: number,
+  keepMounted = false,
+): readonly T[] | undefined {
+  if (!range) return hits;
+  const start = range.left - layout.left;
+  const end = range.right - layout.left;
+  const visible = hits.filter(hit => {
+    const offset = projectTimelineHitMarkerLeftPx(hit.leftPx);
+    return offset >= start && offset <= end;
+  });
+  if (keepMounted || visible.length || (start <= layout.width && end >= 0)) return visible;
+  for (const bar of bars ?? noDurationBars) {
+    const { left, width } = durationBarLayout(bar, pxPerFrame);
+    if (left <= end && left + width >= start) return visible;
+  }
 }
 
 const noDurationBars = [] as const;

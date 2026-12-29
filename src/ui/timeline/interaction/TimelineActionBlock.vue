@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import { formatFrameSeconds } from '../timeFormatting';
-import type { TimelineViewport } from '../useTimelineViewport';
 import { useTimelineEditorAccess } from '@/ui/timeline/timelineEditorAccess';
 import { EaTooltip } from '@/design-system';
 /**
@@ -9,7 +8,7 @@ import { EaTooltip } from '@/design-system';
  * 只管画形状、配色和编辑状态，不读项目数据也不碰模拟器；命中点、警告这类内容
  * 由外部算好传进来，不让这个组件像旧版 ActionItem 那样什么都管。
  */
-import { computed, ref } from 'vue';
+import { computed, onBeforeUnmount, ref } from 'vue';
 import { EditPen } from '@element-plus/icons-vue';
 import type { OperationType } from '../../../core/game-data/operatorDefinition';
 import { PROJECT_FPS } from '../../../core/project/schema';
@@ -24,6 +23,7 @@ import {
 
 import type { TimelineSkillBlockLayout } from '../timelineEditorViewModel';
 import {
+  durationBarLayout,
   skillCooldownColor,
   skillTypeColor,
   type TimelineBlockDisplay,
@@ -58,7 +58,6 @@ const props = defineProps<
       warningFallbackText: string;
       /** 技能块上的独立命中点标记，点击后打开命中详情。 */
       hits: readonly TimelineHitMarkerView[];
-      viewport: TimelineViewport;
       /** 由该技能产生的时间膨胀流光，沿用旧版从技能块左侧开始并裁剪到块内。 */
       timeDilationSegments?: readonly { readonly left: number; readonly width: number }[];
       pxPerFrame: number;
@@ -147,22 +146,8 @@ function setHovered(value: boolean): void {
   emit('hoverChange', props.actionId, value);
 }
 
-const visibleHits = computed<readonly TimelineHitMarkerView[] | undefined>(previous => {
-  const hits = props.hits;
-  if (hits.length === 0) return undefined;
-  const range = props.viewport.tracks;
-  if (!range) return hits;
-  const start = range.left - props.left;
-  const end = range.right - props.left;
-  const visible = hits.filter(hit => {
-    const offset = projectTimelineHitMarkerLeftPx(hit.leftPx);
-    return offset >= start && offset <= end;
-  });
-  if (visible.length === 0) return undefined;
-  if (visible.length === hits.length) return hits;
-  return previous?.length === visible.length && visible.every((hit, i) => hit === previous[i])
-    ? previous
-    : visible;
+onBeforeUnmount(() => {
+  if (hovered.value) setHovered(false);
 });
 
 function markerStyle(marker: TimelineHitMarkerView): Record<string, string> {
@@ -173,10 +158,11 @@ function markerStyle(marker: TimelineHitMarkerView): Record<string, string> {
 }
 
 function durationBarStyle(bar: TimelineDurationBar) {
+  const { left, width } = durationBarLayout(bar, props.pxPerFrame);
   return {
-    left: `${bar.offsetFrames * props.pxPerFrame}px`,
+    left: `${left}px`,
     top: `${56 + bar.row * 8}px`,
-    width: `${Math.max(1, bar.durationFrames * props.pxPerFrame)}px`,
+    width: `${width}px`,
   };
 }
 </script>
@@ -227,7 +213,7 @@ function durationBarStyle(bar: TimelineDurationBar) {
     </template>
     <span v-if="durationPending" class="duration-pending-mark" aria-hidden="true"></span>
     <span
-      v-for="hit in visibleHits"
+      v-for="hit in hits"
       :key="`${hit.hitId}:${hit.executionFrame ?? 'preview'}`"
       class="hit-marker"
       :class="{

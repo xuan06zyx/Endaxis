@@ -26,6 +26,7 @@ import {
   type EnemyTrackClipboard,
 } from './interaction/enemyTrackClipboard';
 import TimelineEnemyEffectMarkers from './results/TimelineEnemyEffectMarkers.vue';
+import { enemyDamageHitInView } from './results/enemyEffectViewport';
 import TimelineDamageHit from './results/TimelineDamageHit.vue';
 import TimelineFramedMarker from './results/TimelineFramedMarker.vue';
 import TimelineControlSwitchMarker from './results/TimelineControlSwitchMarker.vue';
@@ -139,6 +140,7 @@ import {
 import TimelineActionBlock from './interaction/TimelineActionBlock.vue';
 import {
   projectDurationBars,
+  visibleSkillBlockHits,
   stableBlockItems,
   skillTypeColor,
   type TimelineBlockDisplay,
@@ -1684,6 +1686,13 @@ const simulationService = new WorkerScenarioSimulationService(
   ),
   selection => selection.capture(editorGameDataRepository),
   buildPreview,
+  globalThis.crossOriginIsolated && typeof SharedArrayBuffer !== 'undefined'
+    ? async () => {
+        const { createSharedTimeline } =
+          await import('../../application/simulation/editorSimulationService');
+        return createSharedTimeline(editorGameDataRepository);
+      }
+    : undefined,
 );
 const timelinePreview = new InteractiveTimelinePreview(
   simulationService,
@@ -1769,7 +1778,7 @@ const publishedDetails = computed(() => {
   const history = publishedSimulation.value?.run.receiptHistory;
   return history instanceof TimelinePreview ? history.details : undefined;
 });
-const analysisSource = useTimelineQuery<TimelineDamageSource>(() => {
+const { result: analysisSource } = useTimelineQuery<TimelineDamageSource>(() => {
   if (!showDamageAnalysis.value && !mobileAnalysisVisible.value) return;
   const scenario = publishedSimulation.value?.scenario;
   if (!scenario) return;
@@ -2213,6 +2222,7 @@ const {
   cancel: cancelItemMove,
   discard: discardItemMove,
   consumeClick: consumeItemClick,
+  refreshViewport: refreshItemMoveViewport,
 } = useTimelineItemMove({
   readOnly: scenarioReadOnly,
   scenario,
@@ -2225,15 +2235,13 @@ const {
   headerWidth: TIMELINE_TRACK_HEADER_WIDTH,
   rulerHeight: TIMELINE_RULER_HEIGHT,
   verticalAutoScroll: () => buffLayoutMode.value !== 'compact',
-  pointerFrame: x => {
-    const left = timelineSurface.value?.getBoundingClientRect().left ?? 0;
-    return timelinePxToExactFrame(
-      x - left - TIMELINE_TRACK_HEADER_WIDTH,
+  pointerFrame: laneX =>
+    timelinePxToExactFrame(
+      laneX,
       battleSettings.value.prepFrames,
       pxPerFrame.value,
       prepExpanded.value,
-    );
-  },
+    ),
   commit: commitScenario,
   simulate: ensureCurrentSimulation,
   blocked: () => ElMessage.warning(t('timelineGrid.action.locked')),
@@ -2443,7 +2451,10 @@ watch(
   ([viewport, surface], _previous, onCleanup) => {
     updateTimelineViewportMetrics();
     if (typeof ResizeObserver === 'undefined' || viewport === null) return;
-    const observer = new ResizeObserver(updateTimelineViewportMetrics);
+    const observer = new ResizeObserver(entries => {
+      updateTimelineViewportMetrics();
+      if (entries.some(entry => entry.target === viewport)) refreshItemMoveViewport();
+    });
     observer.observe(viewport);
     if (surface !== null) observer.observe(surface);
     onCleanup(() => observer.disconnect());
@@ -2740,6 +2751,14 @@ const enemyOverviewStatuses = computed(() =>
   ),
 );
 
+function visibleOverviewDamage(id: string) {
+  const hits = enemyOverviewStatuses.value.get(id)?.damageHits ?? [];
+  const range = timelineViewport.tracks;
+  if (!range) return hits;
+  const { x } = timelineAxis.value;
+  return hits.filter(hit => enemyDamageHitInView(range, x(hit.group[0]!.frame)));
+}
+
 const operatorSkillOutcomes = computed(() =>
   projectOperatorSkillOutcomes(receiptGroups.value.actions),
 );
@@ -2914,14 +2933,18 @@ const mobileSelectedDamage = computed<MobileCastDamage>(() => {
     mobileStandaloneDamage.value,
   );
 });
-function castHitMarkers(cast: TimelineSkillCastViewModel): TimelineHitMarkerView[] {
+interface BlockHit extends TimelineHitMarkerView {
+  label?: TimelineHitEffectLabel;
+}
+
+function castHitMarkers(cast: TimelineSkillCastViewModel, scale: number): BlockHit[] {
   const selection = hitLayout.value.forCast(cast);
   if (!selection) return [];
   if (selection.kind === 'preview') {
     return selection.hits.map(({ stepKey, hitId, frameOffset }) => ({
       stepKey,
       hitId,
-      leftPx: frameOffset * pxPerFrame.value,
+      leftPx: frameOffset * scale,
     }));
   }
   const publishedStartFrame = skillCastActualStartFrames.value.get(cast.id) ?? cast.startFrame;
@@ -2929,12 +2952,12 @@ function castHitMarkers(cast: TimelineSkillCastViewModel): TimelineHitMarkerView
     stepKey: hit.stepKey,
     hitId: hit.hitId,
     executionFrame: hit.frame,
-    leftPx: (hit.frame - publishedStartFrame) * pxPerFrame.value,
+    leftPx: (hit.frame - publishedStartFrame) * scale,
     triggered: hit.triggered,
     stackIndex: hit.stackIndex,
     linkBuffed: hit.linkBuffed,
     hasOverride: hit.hasOverride,
-    title: hitMarkerTitle(hit.label),
+    label: hit.label,
   }));
 }
 
@@ -2952,30 +2975,67 @@ interface SkillBlockModel {
   display: TimelineBlockDisplay;
 }
 
-const skillBlocksByTrack = computed<SkillBlockModel[][]>(previous =>
-  trackModels.value.map((track, trackIndex) => {
+// 命中与持续条相对技能起点定位，滚动、选择和移动预览无需重新投影。
+const skillBlockContents = computed(() => {
+  const scale = pxPerFrame.value;
+  return trackModels.value.map(track => {
     const visible = isOperatorEffectsVisible(track.trackIndex);
     const showHits = visible && timelineViewLayers.value.hitMarkers;
     const showDecorations = visible && timelineViewLayers.value.skillDecorations;
-    return track.skillCasts.map((cast, i) => {
-      const prior = previous?.[trackIndex]?.[i];
-      const old = prior?.cast.id === cast.id ? prior : undefined;
-      const label = timelineCastLabel(cast, track);
-      return {
+    return {
+      track,
+      showDecorations,
+      contents: track.skillCasts.map(cast => ({
         cast,
-        hits: stableBlockItems(showHits ? castHitMarkers(cast) : [], old?.hits),
+        hits: showHits ? castHitMarkers(cast, scale) : [],
+        bars: showDecorations ? durationBarsForCast(cast) : undefined,
+      })),
+    };
+  });
+});
+
+// 连线和选择仍使用全轴布局。裁剪到可见命中后再解析名称、提示和诊断。
+const visibleSkillBlocksByTrack = computed<SkillBlockModel[][]>(previous => {
+  const range = timelineViewport.tracks;
+  const layouts = skillCastBlockLayout.value;
+  const scale = pxPerFrame.value;
+  const selected = actionSelection.value.selectedIds;
+  const connecting = connectionDrag.value?.skillCastId;
+  const dragging = draggingPlan.value !== null;
+  return skillBlockContents.value.map(({ track, showDecorations, contents }, trackIndex) => {
+    const prior = new Map(previous?.[trackIndex]?.map(block => [block.cast.id, block]));
+    const blocks: SkillBlockModel[] = [];
+    for (const { cast, hits: allHits, bars } of contents) {
+      const hits = visibleSkillBlockHits(
+        range,
+        layouts.get(cast.id)!,
+        allHits,
+        bars,
+        scale,
+        selected.has(cast.id) ||
+          connecting === cast.id ||
+          (dragging && itemDragging('skill', cast.id)),
+      );
+      if (!hits) continue;
+      const old = prior.get(cast.id);
+      const label = timelineCastLabel(cast, track);
+      blocks.push({
+        cast,
+        hits: stableBlockItems(
+          hits.map(({ label, ...hit }) => (label ? { ...hit, title: hitMarkerTitle(label) } : hit)),
+          old?.hits,
+        ),
         display: {
           label,
           showDecorations,
           warningText: castWarningTitle(cast, track, label),
-          durationBars: showDecorations
-            ? stableBlockItems(durationBarsForCast(cast), old?.display.durationBars)
-            : undefined,
+          durationBars: bars && stableBlockItems(bars, old?.display.durationBars),
         },
-      };
-    });
-  }),
-);
+      });
+    }
+    return blocks;
+  });
+});
 
 const hitDetailTarget = useSimulationReceiptSelection(publishedReceiptEntries);
 const hitDetail = computed(() => {
@@ -5807,7 +5867,7 @@ function setMobileGuideFrame(frame: number | null): void {
                   @select="selectSkillCastGroup(group.ids)"
                 />
                 <div
-                  v-for="{ cast, display, hits } in skillBlocksByTrack[track.trackIndex]"
+                  v-for="{ cast, display, hits } in visibleSkillBlocksByTrack[track.trackIndex]"
                   :key="cast.id"
                   class="cast-position"
                   :style="{ left: `${skillCastBlockLayout.get(cast.id)!.left}px` }"
@@ -5815,7 +5875,6 @@ function setMobileGuideFrame(frame: number | null): void {
                   <TimelineActionBlock
                     :action-id="cast.id"
                     :hits="hits"
-                    :viewport="timelineViewport"
                     v-bind="{
                       ...display,
                       ...skillCastBlockLayout.get(cast.id)!,
@@ -5953,6 +6012,7 @@ function setMobileGuideFrame(frame: number | null): void {
                 >
                   <template #hits="{ id, iconSize, statusTop }">
                     <TimelineEnemyEffectMarkers
+                      :range="timelineViewport.tracks"
                       :markers="enemyOverviewStatuses.get(id)?.markers ?? []"
                       :positions="enemyOverviewStatuses.get(id)?.markerPositions ?? []"
                       :icon-size="iconSize"
@@ -5961,7 +6021,7 @@ function setMobileGuideFrame(frame: number | null): void {
                       @open-damage-detail="hitDetailTarget = $event"
                     />
                     <TimelineDamageHit
-                      v-for="hit in enemyOverviewStatuses.get(id)?.damageHits ?? []"
+                      v-for="hit in visibleOverviewDamage(id)"
                       :key="hit.group[0]!.sequence"
                       :x="timelineFramePx(hit.group[0]!.frame)"
                       :has-override="hit.group.some(hasHitOverride)"
@@ -6019,6 +6079,7 @@ function setMobileGuideFrame(frame: number | null): void {
             </template>
             <template #poise="{ compact }">
               <TimelineResourceCurves
+                :viewport="timelineViewport"
                 :compact="compact"
                 :poise-broken-segments="monitoredTimeline?.broken ?? []"
                 :poise-knot-segments="monitoredCurves?.knots ?? []"
@@ -6033,6 +6094,7 @@ function setMobileGuideFrame(frame: number | null): void {
             </template>
             <template #sp="{ compact }">
               <TimelineResourceCurves
+                :viewport="timelineViewport"
                 :compact="compact"
                 :curve="simulationRun.resourceCurves.sp"
                 :timeline-width="timelineWidth"
