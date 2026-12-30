@@ -536,6 +536,10 @@
       "mainTarget": "主攻击目标",
       "setMainTarget": "设为主攻击目标",
       "backToOverview": "返回敌人总览",
+      "buffsAtLastHit": "Buff 取样 · 末次受击 {time}",
+      "buffsAtSelection": "Buff 取样 · 回看 {time}（Esc 退出）",
+      "noHit": "暂无受击记录",
+      "outsideSimulation": "{time} 超出模拟范围（Esc 退出回看）",
       "name": "敌人名称",
       "spawn": "出生",
       "enter": "切入",
@@ -1937,7 +1941,8 @@
         "cryo": "寒冷",
         "lifeDrain": "生命汲取",
         "nature": "自然",
-        "ether": "超域"
+        "ether": "超域",
+        "fixed": "固定"
       },
       "damageTagNames": {
         "normalAttack": "普通攻击",
@@ -2445,7 +2450,8 @@
     },
     "hints": {
       "noRefineNonGold": "非金色装备无精锻",
-      "clickOrDrag": "点击选中技能 / 拖出后放到时间轴"
+      "clickOrDrag": "点击选中技能 / 拖出后放到时间轴",
+      "recommendedSegment": "推荐下一段"
     },
     "tabs": {
       "operator": "属性",
@@ -2752,14 +2758,6 @@
     }
   },
   "hitEditor": {
-    "elements": {
-      "fixed": "固定",
-      "physical": "物理",
-      "heat": "灼热",
-      "cryo": "寒冷",
-      "electric": "电磁",
-      "nature": "自然"
-    },
     "skillTypes": {
       "basicAttack": "普攻",
       "battleSkill": "战技",
@@ -3119,7 +3117,6 @@
     "criticalResult": "暴击结果",
     "criticalHit": "暴击",
     "nonCriticalHit": "未暴击",
-    "cannotCritical": "不可暴击",
     "attack": "攻击",
     "multiplier": "伤害倍率",
     "multiplierAddition": "倍率加算",
@@ -3154,6 +3151,16 @@
     "artsIntensity": "源石技艺强度",
     "artsIntensityDetail": "{value} 点",
     "additionalScale": "额外倍率"
+  },
+  "skillSegmentNames": {
+    "cloudtrapper": "断云",
+    "trailAndMangle": "追形",
+    "worldSplitter": "开天",
+    "initialStroke": "起墨",
+    "finalStroke": "收笔",
+    "boltRush": "奔霆",
+    "leaveMyFriendsAlone": "离我的朋友远点！",
+    "zoneMarking": "区域标记"
   },
   "skillNames": {
     "enhanced": {

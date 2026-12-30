@@ -2,6 +2,7 @@ import type { OperationType } from '../../../core/game-data/operatorDefinition';
 import type { Appearance } from '../../appearance/appearance';
 import { lightTrackColors } from '../../gameColors';
 import type { TimelineSkillBlockLayout } from '../timelineEditorViewModel';
+import type { TimelineSkillSegmentDisplay } from '../timelineSkillLabels';
 import type { TimelineViewport } from '../useTimelineViewport';
 import {
   projectTimelineHitMarkerLeftPx,
@@ -10,6 +11,7 @@ import {
 
 export interface TimelineBlockDisplay {
   label: string;
+  segment?: TimelineSkillSegmentDisplay;
   warningText: string;
   showDecorations: boolean;
   durationBars?: readonly TimelineDurationBar[];
@@ -35,6 +37,22 @@ export function durationBarLayout(bar: TimelineDurationBar, pxPerFrame: number) 
     left: bar.offsetFrames * pxPerFrame,
     width: Math.max(1, bar.durationFrames * pxPerFrame),
   };
+}
+
+/** 连携窗口和手动冷却的时长从左端向右显示，短条的文字可能超出结束帧。 */
+export function visibleComboBands<T extends { startFrame: number; endFrame: number }>(
+  range: TimelineViewport['tracks'],
+  bands: readonly T[],
+  x: (frame: number) => number,
+): readonly T[] {
+  if (!range) return bands;
+  const labelWidth = 64;
+  return bands.filter(band => {
+    const left = x(band.startFrame);
+    return (
+      left <= range.right && (left + labelWidth >= range.left || x(band.endFrame) >= range.left)
+    );
+  });
 }
 
 /** 块、命中、持续条都在视口外时省略整块。选中和拖动中的块仍需挂载。 */
